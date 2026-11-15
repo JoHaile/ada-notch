@@ -35,7 +35,7 @@ fn symbol_info(code: &str) -> (&'static str, &'static str) {
     } else if let Some(b) = code.strip_suffix("_day") {
         (b, false)
     } else if let Some(b) = code.strip_suffix("_polartwilight") {
-        (b, false)
+        (b, true)
     } else {
         (code, false)
     };
@@ -45,7 +45,7 @@ fn symbol_info(code: &str) -> (&'static str, &'static str) {
     } else if base.starts_with("fair") {
         (if is_night { GLYPH_CLEAR_NIGHT } else { GLYPH_CLEAR_DAY }, "Fair")
     } else if base.starts_with("partlycloudy") {
-        (GLYPH_PARTLY_CLOUDY, "Partly cloudy")
+        (if is_night { GLYPH_CLEAR_NIGHT } else { GLYPH_PARTLY_CLOUDY }, "Partly cloudy")
     } else if base.starts_with("cloudy") {
         (GLYPH_CLOUDY, "Cloudy")
     } else if base.starts_with("fog") {
@@ -199,7 +199,7 @@ fn symbol_tint(code: &str) -> Color {
     } else if let Some(b) = code.strip_suffix("_day") {
         (b, false)
     } else if let Some(b) = code.strip_suffix("_polartwilight") {
-        (b, false)
+        (b, true)
     } else {
         (code, false)
     };
@@ -207,7 +207,7 @@ fn symbol_tint(code: &str) -> Color {
     if base.starts_with("clearsky") || base.starts_with("fair") {
         if is_night { rgb(0x26346E) } else { rgb(0xC8742A) }
     } else if base.starts_with("partlycloudy") {
-        rgb(0x3C6E9E)
+        if is_night { rgb(0x2E4470) } else { rgb(0x3C6E9E) }
     } else if base.starts_with("cloudy") {
         rgb(0x4E5A68)
     } else if base.starts_with("fog") {
@@ -978,12 +978,26 @@ mod tests {
     }
 
     #[test]
+    fn symbol_icons_and_night_variants() {
+        assert_eq!(symbol_info("clearsky_night"), (GLYPH_CLEAR_NIGHT, "Clear"));
+        assert_eq!(symbol_info("fair_night"), (GLYPH_CLEAR_NIGHT, "Fair"));
+        assert_eq!(symbol_info("partlycloudy_night"), (GLYPH_CLEAR_NIGHT, "Partly cloudy"));
+        assert_eq!(symbol_info("partlycloudy_polartwilight"), (GLYPH_CLEAR_NIGHT, "Partly cloudy"));
+        assert_eq!(symbol_info("clearsky_day"), (GLYPH_CLEAR_DAY, "Clear"));
+        assert_eq!(symbol_info("fair_day"), (GLYPH_CLEAR_DAY, "Fair"));
+        assert_eq!(symbol_info("partlycloudy_day"), (GLYPH_PARTLY_CLOUDY, "Partly cloudy"));
+        assert_eq!(symbol_info("rain"), (GLYPH_RAIN, "Rain"));
+    }
+
+    #[test]
     fn tint_colors_by_symbol_and_alert_priority() {
         assert_eq!(tint_for("clearsky_day", None), rgb(0xC8742A));
         assert_eq!(tint_for("fair_day", None), rgb(0xC8742A));
         assert_eq!(tint_for("clearsky_night", None), rgb(0x26346E));
         assert_eq!(tint_for("fair_night", None), rgb(0x26346E));
         assert_eq!(tint_for("partlycloudy_day", None), rgb(0x3C6E9E));
+        assert_eq!(tint_for("partlycloudy_night", None), rgb(0x2E4470));
+        assert_eq!(tint_for("partlycloudy_polartwilight", None), rgb(0x2E4470));
         assert_eq!(tint_for("cloudy", None), rgb(0x4E5A68));
         assert_eq!(tint_for("rain", None), rgb(0x2C5F96));
         assert_eq!(tint_for("lightdrizzle_day", None), rgb(0x2C5F96));

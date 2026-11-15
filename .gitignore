@@ -2,3 +2,4 @@ target/
 *.tmp
 dist/
 __pycache__/
+.ref/
