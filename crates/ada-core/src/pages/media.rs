@@ -27,7 +27,7 @@ use windows::Media::Control::{
 };
 use windows::Storage::Streams::DataReader;
 
-use crate::gfx::{Align, DrawCtx, Point, Rect, TextStyle, Weight};
+use crate::gfx::{Align, Color, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::http;
 use crate::pages::{Activity, Host, Mouse, Page};
 use crate::theme;
@@ -120,7 +120,7 @@ impl Snapshot {
 
 enum Msg {
     Session(Option<Snapshot>),
-    Art { key: u64, bytes: Vec<u8> },
+    Art { key: u64, bytes: Vec<u8>, tint: Option<Color> },
     Lyrics { key: u64, lyrics: Lyrics },
 }
 
@@ -357,7 +357,8 @@ fn refresh(state: &mut WorkerState, manager: &Manager, cmd_tx: &Sender<Cmd>, out
         state.art_tries += 1;
         if let Some(bytes) = read_thumbnail(&props) {
             state.art_loaded = true;
-            if out.send(Msg::Art { key, bytes }).is_err() {
+            let tint = art_tint(&bytes).ok().flatten().map(pill_shade);
+            if out.send(Msg::Art { key, bytes, tint }).is_err() {
                 return false;
             }
         }
@@ -408,6 +409,99 @@ fn read_thumbnail(props: &MediaProps) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; loaded as usize];
     reader.ReadBytes(&mut buf).ok()?;
     Some(buf)
+}
+
+/// Decodes and samples cover art on the media worker, never during drawing.
+fn art_tint(bytes: &[u8]) -> windows::core::Result<Option<Color>> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let _com = ComGuard;
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
+        let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, 32, 32, WICBitmapInterpolationModeFant)?;
+        let converter = wic.CreateFormatConverter()?;
+        converter.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let mut pixels = [0u8; 32 * 32 * 4];
+        converter.CopyPixels(std::ptr::null(), 32 * 4, &mut pixels)?;
+        Ok(dominant_color(&pixels))
+    }
+}
+
+/// Alpha-weighted 4-bit RGB buckets; muted and dark pixels have less influence.
+fn dominant_color(pixels: &[u8]) -> Option<Color> {
+    let mut buckets = vec![[0.0f32; 5]; 4096];
+    let mut total = [0.0f32; 4];
+    let mut colorful = false;
+    for p in pixels.chunks_exact(4) {
+        if p[3] == 0 {
+            continue;
+        }
+        let alpha = p[3] as f32 / 255.0;
+        // WIC returns premultiplied BGRA; recover straight RGB before voting.
+        let r = (p[2] as f32 / p[3] as f32).min(1.0);
+        let g = (p[1] as f32 / p[3] as f32).min(1.0);
+        let b = (p[0] as f32 / p[3] as f32).min(1.0);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let saturation = if max > 0.0 { (max - min) / max } else { 0.0 };
+        let brightness = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        colorful |= saturation > 0.15 && brightness >= 0.12;
+        let weight = alpha * saturation.powi(2).max(0.01)
+            * if brightness < 0.12 { 0.02 } else { 1.0 };
+        let index = (((r * 255.0) as usize) >> 4) << 8
+            | (((g * 255.0) as usize) >> 4) << 4
+            | ((b * 255.0) as usize) >> 4;
+        let bucket = &mut buckets[index];
+        bucket[0] += weight;
+        bucket[1] += r * alpha;
+        bucket[2] += g * alpha;
+        bucket[3] += b * alpha;
+        bucket[4] += alpha;
+        total[0] += r * alpha;
+        total[1] += g * alpha;
+        total[2] += b * alpha;
+        total[3] += alpha;
+    }
+    if total[3] == 0.0 {
+        return None;
+    }
+    if colorful {
+        let best = buckets.iter().max_by(|a, b| a[0].total_cmp(&b[0])).unwrap();
+        Some(Color::rgba((best[1] / best[4]).clamp(0.0, 1.0), (best[2] / best[4]).clamp(0.0, 1.0), (best[3] / best[4]).clamp(0.0, 1.0), 1.0))
+    } else {
+        Some(Color::rgba((total[0] / total[3]).clamp(0.0, 1.0), (total[1] / total[3]).clamp(0.0, 1.0), (total[2] / total[3]).clamp(0.0, 1.0), 1.0))
+    }
+}
+
+/// Preserves hue while clamping HSL lightness and saturation for a pill.
+fn pill_shade(c: Color) -> Color {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    let delta = max - min;
+    let lightness = (max + min) / 2.0;
+    let l = lightness.clamp(0.28, 0.42);
+    if delta <= f32::EPSILON {
+        return Color::rgba(l, l, l, 1.0);
+    }
+    let saturation = (delta / (1.0 - (2.0 * lightness - 1.0).abs()).max(f32::EPSILON)).min(0.75);
+    let chroma = (1.0 - (2.0 * l - 1.0).abs()) * saturation;
+    let m = l - chroma / 2.0;
+    let channel = |v: f32| (v - min) / delta * chroma + m;
+    Color::rgba(channel(c.r), channel(c.g), channel(c.b), 1.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -616,7 +710,7 @@ pub struct MediaPage {
     cmd_tx: Sender<Cmd>,
     shared: Arc<Shared>,
     snap: Option<Snapshot>,
-    art: Option<(u64, Vec<u8>)>,
+    art: Option<(u64, Vec<u8>, Option<Color>)>,
     lyrics: Lyrics,
     show_lyrics: bool,
     plain_scroll: usize,
@@ -756,13 +850,13 @@ impl MediaPage {
     }
 
     /// Album art (or a placeholder) in `r` with rounded corners.
-    fn draw_art(&self, ctx: &mut DrawCtx, r: Rect, radius: f32) {
+    fn draw_art(&self, ctx: &mut DrawCtx, r: Rect, radius: f32, background: Color) {
         match &self.art {
-            Some((key, bytes)) => {
+            Some((key, bytes, _)) => {
                 ctx.image_dynamic(*key, bytes, r, 1.0);
                 // Round the corners by painting the notch background over them.
                 let w = radius * 0.42 + 0.6;
-                ctx.stroke_rect(r.inset(-w, -w), radius + w / 2.0, theme::BG, w, false);
+                ctx.stroke_rect(r.inset(-w, -w), radius + w / 2.0, background, w, false);
             }
             None => {
                 ctx.fill_rect(r, radius, theme::CARD);
@@ -858,9 +952,9 @@ impl Page for MediaPage {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Session(s) => redraw |= self.apply_session(s),
-                Msg::Art { key, bytes } => {
+                Msg::Art { key, bytes, tint } => {
                     if self.snap.as_ref().is_some_and(|s| s.key == key) {
-                        self.art = Some((key, bytes));
+                        self.art = Some((key, bytes, tint));
                         redraw = true;
                     }
                 }
@@ -898,7 +992,7 @@ impl Page for MediaPage {
         let pos = s.position_now();
 
         // Art; hover hint for the lyrics toggle.
-        self.draw_art(ctx, l.art, 12.0);
+        self.draw_art(ctx, l.art, 12.0, theme::BG);
         if self.hover == Some(Hit::Art) {
             ctx.stroke_rect(l.art, 12.0, theme::BORDER, 1.0, false);
         }
@@ -1008,12 +1102,17 @@ impl Page for MediaPage {
         active.then_some(Activity { priority: 30, width: ACTIVITY_W })
     }
 
+    fn tint(&self) -> Option<Color> {
+        self.activity()?;
+        self.art.as_ref().and_then(|(_, _, tint)| *tint)
+    }
+
     fn draw_activity(&mut self, ctx: &mut DrawCtx, notch: Rect) {
         let Some(s) = &self.snap else { return };
         let cy = notch.y + theme::notch::COLLAPSED_H / 2.0;
 
         let art = Rect::new(notch.x + 11.0, cy - 10.0, 20.0, 20.0);
-        self.draw_art(ctx, art, 5.0);
+        self.draw_art(ctx, art, 5.0, self.tint().unwrap_or(theme::BG));
 
         // Four audio bars, flat while paused.
         const BARS: usize = 4;
@@ -1051,5 +1150,138 @@ impl Page for MediaPage {
 
     fn activity_animating(&self) -> bool {
         self.snap.as_ref().is_some_and(|s| s.playing)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn art_tint_decodes_bmp_after_invalid_input() {
+        assert!(art_tint(&[]).is_err());
+        let mut bmp = vec![0u8; 70];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&70u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&2i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&2i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[34..38].copy_from_slice(&16u32.to_le_bytes());
+        for offset in [54, 57, 62, 65] {
+            bmp[offset + 2] = 255;
+        }
+        assert_eq!(art_tint(&bmp).unwrap(), Some(Color::rgba(1.0, 0.0, 0.0, 1.0)));
+    }
+
+    #[test]
+    fn tint_follows_activity_lifetime() {
+        let (_, rx) = mpsc::channel();
+        let (cmd_tx, _) = mpsc::channel();
+        let now = Instant::now();
+        let tint = Color::rgba(0.5, 0.2, 0.2, 1.0);
+        let mut page = MediaPage {
+            rx,
+            cmd_tx,
+            shared: Arc::new(Shared {
+                epoch: now,
+                last_draw_ms: AtomicU64::new(0),
+                playing: AtomicBool::new(true),
+                closed: AtomicBool::new(false),
+            }),
+            snap: Some(Snapshot {
+                key: 1,
+                title: "Track".to_string(),
+                artist: String::new(),
+                album: String::new(),
+                source: String::new(),
+                playing: true,
+                position: 0.0,
+                duration: 60.0,
+                sampled: now,
+            }),
+            art: Some((1, Vec::new(), Some(tint))),
+            lyrics: Lyrics::Missing,
+            show_lyrics: false,
+            plain_scroll: 0,
+            hover: None,
+            paused_since: None,
+            epoch: now,
+        };
+        assert_eq!(page.tint(), Some(tint));
+        page.snap.as_mut().unwrap().playing = false;
+        page.paused_since = Some(now);
+        assert_eq!(page.tint(), Some(tint));
+        page.paused_since = Some(now - PAUSE_HOLD);
+        assert!(page.activity().is_none());
+        assert_eq!(page.tint(), None);
+        page.paused_since = None;
+        assert_eq!(page.tint(), None);
+        page.snap.as_mut().unwrap().playing = true;
+        assert_eq!(page.tint(), Some(tint));
+        page.snap.as_mut().unwrap().title.clear();
+        assert_eq!(page.tint(), None);
+        page.snap = None;
+        assert_eq!(page.tint(), None);
+    }
+
+    #[test]
+    fn pill_shade_clamps_lightness_and_saturation() {
+        for c in [
+            Color::rgba(1.0, 1.0, 0.9, 1.0),
+            Color::rgba(0.01, 0.02, 0.03, 1.0),
+            Color::rgba(0.5, 0.5, 0.5, 1.0),
+            Color::rgba(1.0, 0.0, 0.0, 1.0),
+            Color::rgba(0.0, 0.0, 0.0, 1.0),
+            Color::rgba(1.0, 1.0, 1.0, 1.0),
+            Color::rgba(1.0 + f32::EPSILON, 1.0, 1.0 - f32::EPSILON, 1.0),
+        ] {
+            let shade = pill_shade(c);
+            let max = shade.r.max(shade.g).max(shade.b);
+            let min = shade.r.min(shade.g).min(shade.b);
+            let l = (max + min) / 2.0;
+            let s = (max - min) / (1.0 - (2.0 * l - 1.0).abs());
+            assert!((0.28 - 1e-6..=0.42 + 1e-6).contains(&l));
+            assert!(s <= 0.75 + 1e-6);
+            assert!([shade.r, shade.g, shade.b].iter().all(|v| (0.0..=1.0).contains(v)));
+            assert_eq!(shade.a, 1.0);
+        }
+        let red = pill_shade(Color::rgba(1.0, 0.0, 0.0, 1.0));
+        assert!(red.r > red.g && red.g == red.b);
+    }
+
+    #[test]
+    fn dominant_color_prefers_red_over_dark_gray() {
+        let mut pixels = [24, 24, 24, 255].repeat(60);
+        pixels.extend([0, 0, 255, 255].repeat(40));
+        assert_eq!(dominant_color(&pixels), Some(Color::rgba(1.0, 0.0, 0.0, 1.0)));
+    }
+
+    #[test]
+    fn dominant_color_falls_back_to_average_and_ignores_transparency() {
+        let pixels = [40, 40, 40, 255, 80, 80, 80, 255, 0, 0, 0, 0];
+        let gray = dominant_color(&pixels).unwrap();
+        assert!((gray.r - 60.0 / 255.0).abs() < 1e-6);
+        assert_eq!(gray.r, gray.g);
+        assert_eq!(gray.g, gray.b);
+        assert_eq!(dominant_color(&[]), None);
+        assert_eq!(dominant_color(&[0, 0, 0, 0]), None);
+        assert_eq!(dominant_color(&[0, 0, 128, 128]), Some(Color::rgba(1.0, 0.0, 0.0, 1.0)));
+    }
+
+    #[test]
+    fn dominant_color_channels_stay_in_range() {
+        for colorful in [false, true] {
+            let mut pixels = Vec::new();
+            for alpha in 1..=255u8 {
+                for _ in 0..8 {
+                    pixels.extend_from_slice(&[if colorful { alpha / 2 } else { alpha }, if colorful { 0 } else { alpha }, alpha, alpha]);
+                }
+            }
+            let color = dominant_color(&pixels).unwrap();
+            assert!([color.r, color.g, color.b].iter().all(|v| (0.0..=1.0).contains(v)));
+        }
     }
 }

@@ -28,7 +28,7 @@ use std::path::PathBuf;
 
 use windows::Win32::Foundation::HWND;
 
-use crate::gfx::{Align, DrawCtx, Point, Rect, TextStyle, Weight};
+use crate::gfx::{Align, Color, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::theme;
 use crate::worker::Waker;
 
@@ -112,6 +112,25 @@ pub trait Page {
     /// running). The highest-priority activity among all pages is shown.
     fn activity(&self) -> Option<Activity> {
         None
+    }
+
+    /// Background color the shell may use behind this page's live activity or
+    /// summary (e.g. the cover art color). `None` = the shell's default.
+    fn tint(&self) -> Option<Color> {
+        None
+    }
+
+    /// Compact always-available view for a small pill when there is no live
+    /// activity (e.g. weather icon + temperature). Draws inside `band`
+    /// (~30 DIP tall, 72..230 DIP wide) and returns true; false = nothing to show.
+    fn draw_summary(&mut self, _ctx: &mut DrawCtx, _band: Rect) -> bool {
+        false
+    }
+
+    /// True while the summary animates (e.g. falling rain); the shell then
+    /// redraws it about 20 times per second.
+    fn summary_animating(&self) -> bool {
+        false
     }
 
     /// Draws this page's live activity inside the collapsed notch `notch`
