@@ -21,6 +21,8 @@ features = [
     "Media_Control",
     "Web_Http",
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
