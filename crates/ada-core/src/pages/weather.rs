@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use crate::gfx::{Align, Color, DrawCtx, Rect, TextStyle, Weight};
+use crate::gfx::{Align, Color, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::http;
 use crate::pages::{Activity, Host, Mouse, Page};
 use crate::theme;
@@ -155,6 +155,128 @@ fn dismiss_rect(area: Rect) -> Rect {
     Rect::new((area.right() - 52.0).max(area.x), area.y, 52.0_f32.min(area.w), 22.0)
 }
 
+const SUMMARY_PARTICLES: usize = 7;
+const FLASH_PERIOD: f32 = 3.6;
+const FLASH_DURATION: f32 = 0.12;
+
+const fn rgb(hex: u32) -> Color {
+    Color::rgba(
+        ((hex >> 16) & 0xFF) as f32 / 255.0,
+        ((hex >> 8) & 0xFF) as f32 / 255.0,
+        (hex & 0xFF) as f32 / 255.0,
+        1.0,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SummaryAnim {
+    None,
+    Rain,
+    Snow,
+    Thunderstorm,
+}
+
+fn summary_anim(code: &str) -> SummaryAnim {
+    let base = code
+        .strip_suffix("_night")
+        .or_else(|| code.strip_suffix("_day"))
+        .or_else(|| code.strip_suffix("_polartwilight"))
+        .unwrap_or(code);
+    if base.contains("thunder") || base.contains("storm") {
+        SummaryAnim::Thunderstorm
+    } else if base.contains("snow") || base.contains("sleet") {
+        SummaryAnim::Snow
+    } else if base.contains("drizzle") || base.contains("rain") {
+        SummaryAnim::Rain
+    } else {
+        SummaryAnim::None
+    }
+}
+
+fn symbol_tint(code: &str) -> Color {
+    let (base, is_night) = if let Some(b) = code.strip_suffix("_night") {
+        (b, true)
+    } else if let Some(b) = code.strip_suffix("_day") {
+        (b, false)
+    } else if let Some(b) = code.strip_suffix("_polartwilight") {
+        (b, false)
+    } else {
+        (code, false)
+    };
+
+    if base.starts_with("clearsky") || base.starts_with("fair") {
+        if is_night { rgb(0x26346E) } else { rgb(0xC8742A) }
+    } else if base.starts_with("partlycloudy") {
+        rgb(0x3C6E9E)
+    } else if base.starts_with("cloudy") {
+        rgb(0x4E5A68)
+    } else if base.starts_with("fog") {
+        rgb(0x5A626B)
+    } else if base.contains("thunder") || base.contains("storm") {
+        rgb(0x45387F)
+    } else if base.contains("snow") || base.contains("sleet") {
+        rgb(0x4F7896)
+    } else if base.contains("drizzle") || base.contains("rain") {
+        rgb(0x2C5F96)
+    } else {
+        rgb(0x4E5A68)
+    }
+}
+
+fn tint_for(symbol: &str, alert: Option<AlertKind>) -> Color {
+    match alert {
+        Some(AlertKind::Thunderstorm) => rgb(0x8A2E2E),
+        Some(_) => rgb(0x8A5A1E),
+        None => symbol_tint(symbol),
+    }
+}
+
+fn particle_phase(t: f32, index: usize, speed: f32) -> f32 {
+    let offset = index as f32 * 0.37;
+    let rate = speed * (1.0 + (index % 3) as f32 * 0.12);
+    (t * rate + offset).rem_euclid(1.0)
+}
+
+fn storm_flash(t: f32) -> bool {
+    let cycle = t.rem_euclid(FLASH_PERIOD);
+    cycle >= 1.0 && cycle < 1.0 + FLASH_DURATION
+}
+
+fn draw_summary_anim(ctx: &mut DrawCtx, band: Rect, anim: SummaryAnim, t: f32) {
+    if anim == SummaryAnim::None || band.w <= 0.0 || band.h <= 0.0 {
+        return;
+    }
+    let color = Color::rgba(1.0, 1.0, 1.0, 0.35);
+    let slot_w = band.w / SUMMARY_PARTICLES as f32;
+    ctx.push_clip(band);
+    match anim {
+        SummaryAnim::Rain | SummaryAnim::Thunderstorm => {
+            let drop_h = 6.0;
+            for i in 0..SUMMARY_PARTICLES {
+                let phase = particle_phase(t, i, 1.3);
+                let x = band.x + (i as f32 + 0.5) * slot_w - (phase - 0.5) * 3.0;
+                let y = band.y - drop_h + phase * (band.h + drop_h);
+                ctx.line(Point { x, y }, Point { x: x - 2.0, y: y + drop_h }, color, 1.2);
+            }
+            if anim == SummaryAnim::Thunderstorm && storm_flash(t) {
+                ctx.fill_rect(band, 0.0, Color::rgba(1.0, 1.0, 1.0, 0.15));
+            }
+        }
+        SummaryAnim::Snow => {
+            for i in 0..SUMMARY_PARTICLES {
+                let phase = particle_phase(t, i, 0.45);
+                let r = 1.2 + (i % 3) as f32 * 0.3;
+                let sway = (t * 2.2 + i as f32 * 1.3).sin() * 3.0;
+                let x = band.x + (i as f32 + 0.5) * slot_w + sway;
+                let y = band.y - r + phase * (band.h + 2.0 * r);
+                ctx.fill_circle(Point { x, y }, r, color);
+            }
+        }
+        SummaryAnim::None => {}
+    }
+    ctx.pop_clip();
+}
+
 struct Weather {
     city: String,
     temp: f32,
@@ -179,6 +301,7 @@ pub struct WeatherPage {
     offline: bool,
     alert: Option<Alert>,
     dismissed: Vec<AlertKind>,
+    epoch: Instant,
 }
 
 impl WeatherPage {
@@ -196,7 +319,7 @@ impl WeatherPage {
                 thread::sleep(if ok { REFRESH_INTERVAL } else { RETRY_INTERVAL });
             }
         });
-        Self { rx, state: State::Locating, offline: false, alert: None, dismissed: Vec::new() }
+        Self { rx, state: State::Locating, offline: false, alert: None, dismissed: Vec::new(), epoch: Instant::now() }
     }
 
     fn update_alert(&mut self) -> bool {
@@ -384,6 +507,45 @@ impl Page for WeatherPage {
 
     fn activity(&self) -> Option<Activity> {
         self.alert.as_ref().map(|_| Activity { priority: 35, width: 200.0 })
+    }
+
+    fn tint(&self) -> Option<Color> {
+        let State::Ready(w) = &self.state else { return None };
+        Some(tint_for(&w.symbol, self.alert.as_ref().map(|a| a.kind)))
+    }
+
+    fn draw_summary(&mut self, ctx: &mut DrawCtx, band: Rect) -> bool {
+        let State::Ready(weather) = &self.state else { return false };
+        let anim = summary_anim(&weather.symbol);
+        draw_summary_anim(ctx, band, anim, self.epoch.elapsed().as_secs_f32());
+
+        let (glyph, label) = symbol_info(&weather.symbol);
+        ctx.text(glyph, Rect::new(band.x + 8.0, band.y, 20.0, band.h), TextStyle::emoji(14.0));
+
+        let temp_str = format!("{}°", round_deg(weather.temp));
+        let temp_style = TextStyle::new(13.0, Weight::Bold, theme::TEXT);
+        let temp_x = band.x + 30.0;
+        let max_temp_w = (band.right() - temp_x - 6.0).max(0.0);
+        let temp_w = (ctx.measure_text(&temp_str, &temp_style) + 2.0).max(24.0).min(max_temp_w);
+        ctx.text(&temp_str, Rect::new(temp_x, band.y, temp_w, band.h), temp_style);
+
+        if band.w >= 120.0 {
+            let status = self.alert.as_ref().map_or(label, |a| a.text.as_str());
+            let status_x = temp_x + temp_w + 6.0;
+            let status_w = (band.right() - status_x - 8.0).max(0.0);
+            if !status.is_empty() && status_w > 0.0 {
+                ctx.text(
+                    status,
+                    Rect::new(status_x, band.y, status_w, band.h),
+                    TextStyle::new(11.0, Weight::Medium, Color::rgba(1.0, 1.0, 1.0, 0.70)),
+                );
+            }
+        }
+        true
+    }
+
+    fn summary_animating(&self) -> bool {
+        matches!(&self.state, State::Ready(w) if summary_anim(&w.symbol) != SummaryAnim::None)
     }
 
     fn draw_activity(&mut self, ctx: &mut DrawCtx, band: Rect) {
@@ -731,6 +893,7 @@ mod tests {
             offline: false,
             alert: None,
             dismissed: Vec::new(),
+            epoch: Instant::now(),
         };
         assert!(page.update_alert_at(now));
         assert_eq!(page.alert.as_ref().unwrap().kind, AlertKind::Wind);
@@ -770,6 +933,7 @@ mod tests {
             offline: false,
             alert: None,
             dismissed: Vec::new(),
+            epoch: Instant::now(),
         };
         assert!(page.update_alert());
         assert!(page.tick());
@@ -794,6 +958,7 @@ mod tests {
             offline: false,
             alert: None,
             dismissed: Vec::new(),
+            epoch: Instant::now(),
         };
         assert!(page.update_alert());
         assert_eq!(page.activity(), Some(Activity { priority: 35, width: 200.0 }));
@@ -810,5 +975,71 @@ mod tests {
         if let State::Ready(w) = &mut page.state { w.conditions[0].wind = 15.0; }
         assert!(page.update_alert());
         assert!(page.activity().is_some());
+    }
+
+    #[test]
+    fn tint_colors_by_symbol_and_alert_priority() {
+        assert_eq!(tint_for("clearsky_day", None), rgb(0xC8742A));
+        assert_eq!(tint_for("fair_day", None), rgb(0xC8742A));
+        assert_eq!(tint_for("clearsky_night", None), rgb(0x26346E));
+        assert_eq!(tint_for("fair_night", None), rgb(0x26346E));
+        assert_eq!(tint_for("partlycloudy_day", None), rgb(0x3C6E9E));
+        assert_eq!(tint_for("cloudy", None), rgb(0x4E5A68));
+        assert_eq!(tint_for("rain", None), rgb(0x2C5F96));
+        assert_eq!(tint_for("lightdrizzle_day", None), rgb(0x2C5F96));
+        assert_eq!(tint_for("heavyrainandthunder", None), rgb(0x45387F));
+        assert_eq!(tint_for("snow_night", None), rgb(0x4F7896));
+        assert_eq!(tint_for("sleet", None), rgb(0x4F7896));
+        assert_eq!(tint_for("fog", None), rgb(0x5A626B));
+
+        assert_eq!(tint_for("clearsky_day", Some(AlertKind::Thunderstorm)), rgb(0x8A2E2E));
+        assert_eq!(tint_for("clearsky_day", Some(AlertKind::Wind)), rgb(0x8A5A1E));
+        assert_eq!(tint_for("rain", Some(AlertKind::Precipitation)), rgb(0x8A5A1E));
+
+        let (_, rx) = mpsc::channel();
+        let mut page = WeatherPage {
+            rx,
+            state: State::Locating,
+            offline: false,
+            alert: None,
+            dismissed: Vec::new(),
+            epoch: Instant::now(),
+        };
+        assert_eq!(page.tint(), None);
+        assert!(!page.summary_animating());
+
+        page.state = State::Ready(Weather {
+            city: String::new(), temp: 18.0, feels_like: 18.0, symbol: "rain_day".to_string(),
+            high: 18.0, low: 18.0, hourly: Vec::new(), fetched_at: Instant::now(),
+            conditions: Vec::new(),
+        });
+        assert_eq!(page.tint(), Some(rgb(0x2C5F96)));
+        assert!(page.summary_animating());
+        page.alert = Some(Alert { kind: AlertKind::Thunderstorm, text: "Thunderstorm".to_string() });
+        assert_eq!(page.tint(), Some(rgb(0x8A2E2E)));
+    }
+
+    #[test]
+    fn summary_animation_states_and_deterministic_phases() {
+        assert_eq!(summary_anim("clearsky_day"), SummaryAnim::None);
+        assert_eq!(summary_anim("partlycloudy_night"), SummaryAnim::None);
+        assert_eq!(summary_anim("fog"), SummaryAnim::None);
+        assert_eq!(summary_anim("rain_day"), SummaryAnim::Rain);
+        assert_eq!(summary_anim("drizzle"), SummaryAnim::Rain);
+        assert_eq!(summary_anim("snow"), SummaryAnim::Snow);
+        assert_eq!(summary_anim("sleet_night"), SummaryAnim::Snow);
+        assert_eq!(summary_anim("rainandthunder"), SummaryAnim::Thunderstorm);
+
+        for i in 0..SUMMARY_PARTICLES {
+            let p0 = particle_phase(0.0, i, 1.3);
+            let p1 = particle_phase(0.25, i, 1.3);
+            assert!((0.0..1.0).contains(&p0));
+            assert!((0.0..1.0).contains(&p1));
+            assert_ne!(p0, p1);
+            assert_eq!(p1, particle_phase(0.25, i, 1.3));
+        }
+        assert!(!storm_flash(0.5));
+        assert!(storm_flash(1.05));
+        assert!(!storm_flash(1.20));
     }
 }
