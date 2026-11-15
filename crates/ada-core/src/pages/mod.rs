@@ -13,8 +13,10 @@ mod calendar;
 mod claude;
 mod focus;
 mod football;
+mod games;
 mod media;
 mod notifications;
+mod privacy;
 mod settings;
 mod shelf;
 mod system;
@@ -178,6 +180,8 @@ pub const ALL_FEATURES: &[Feature] = &[
     Feature { id: "system", label: "System monitor", make: |w| Box::new(system::SystemPage::new(w)) },
     Feature { id: "claude", label: "Claude usage", make: |w| Box::new(claude::ClaudePage::new(w)) },
     Feature { id: "notifications", label: "Notifications", make: |w| Box::new(notifications::NotificationsPage::new(w)) },
+    Feature { id: "privacy", label: "Camera & mic", make: |w| Box::new(privacy::PrivacyPage::new(w)) },
+    Feature { id: "games", label: "Game downloads", make: |w| Box::new(games::GamesPage::new(w)) },
 ];
 
 /// Selects features from [`ALL_FEATURES`] by id, in the order given (unknown
