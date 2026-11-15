@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::gfx::{DrawCtx, Point, Rect, TextStyle, Weight};
-use crate::pages::{self, Host, Mouse, Page};
+use crate::pages::{self, Feature, Flag, Host, Mouse, Page};
 use crate::store;
 use crate::theme;
 use crate::worker::{self, ShellCmd, Waker};
@@ -60,13 +60,14 @@ pub struct SettingsPage {
 }
 
 impl SettingsPage {
-    pub fn new(_waker: Waker) -> Self {
-        let mut rows = Vec::with_capacity(pages::FEATURES.len() + 2);
-        for &(id, label) in pages::FEATURES {
-            rows.push(Row { label, kind: Kind::Feature(id) });
+    pub fn new(_waker: Waker, features: &[Feature], flags: &[Flag]) -> Self {
+        let mut rows = Vec::with_capacity(features.len() + flags.len());
+        for f in features {
+            rows.push(Row { label: f.label, kind: Kind::Feature(f.id) });
         }
-        rows.push(Row { label: "Mascot", kind: Kind::Flag { key: "mascot", default_on: true } });
-        rows.push(Row { label: "Minimal notch", kind: Kind::Flag { key: "minimal", default_on: false } });
+        for f in flags {
+            rows.push(Row { label: f.label, kind: Kind::Flag { key: f.key, default_on: f.default_on } });
+        }
 
         let saved = f32::from_bits(LAST_SCROLL.load(Ordering::Relaxed));
         let scroll = if saved.is_finite() { saved.max(0.0) } else { 0.0 };
@@ -76,7 +77,7 @@ impl SettingsPage {
             map: store::read_kv(FILE),
             rects: Vec::new(),
             last_area: None,
-            view_h: theme::BODY.h,
+            view_h: theme::BODY_H,
             scroll,
             hover: None,
             inside: false,

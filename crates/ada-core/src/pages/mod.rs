@@ -155,58 +155,73 @@ impl Page for Placeholder {
     }
 }
 
-/// Every optional feature, in page order: (id stored in settings, label).
-/// The Settings page itself is always last and cannot be turned off.
-pub const FEATURES: &[(&str, &str)] = &[
-    ("media", "Media & lyrics"),
-    ("shelf", "File shelf"),
-    ("todo", "Todo"),
-    ("calendar", "Calendar"),
-    ("focus", "Focus timer"),
-    ("weather", "Weather"),
-    ("football", "Football"),
-    ("system", "System monitor"),
-    ("claude", "Claude usage"),
-    ("notifications", "Notifications"),
+/// One optional page an application can offer: the id stored in settings, the
+/// label shown in the Settings page and the constructor.
+#[derive(Clone, Copy)]
+pub struct Feature {
+    pub id: &'static str,
+    pub label: &'static str,
+    make: fn(Waker) -> Box<dyn Page>,
+}
+
+/// Every feature `ada-core` ships, in Ada's page order. Pass this (or a subset
+/// from [`features`]) to [`build`]. The Settings page itself is always added
+/// last and cannot be turned off.
+pub const ALL_FEATURES: &[Feature] = &[
+    Feature { id: "media", label: "Media & lyrics", make: |w| Box::new(media::MediaPage::new(w)) },
+    Feature { id: "shelf", label: "File shelf", make: |w| Box::new(shelf::ShelfPage::new(w)) },
+    Feature { id: "todo", label: "Todo", make: |w| Box::new(todo::TodoPage::new(w)) },
+    Feature { id: "calendar", label: "Calendar", make: |w| Box::new(calendar::CalendarPage::new(w)) },
+    Feature { id: "focus", label: "Focus timer", make: |w| Box::new(focus::FocusPage::new(w)) },
+    Feature { id: "weather", label: "Weather", make: |w| Box::new(weather::WeatherPage::new(w)) },
+    Feature { id: "football", label: "Football", make: |w| Box::new(football::FootballPage::new(w)) },
+    Feature { id: "system", label: "System monitor", make: |w| Box::new(system::SystemPage::new(w)) },
+    Feature { id: "claude", label: "Claude usage", make: |w| Box::new(claude::ClaudePage::new(w)) },
+    Feature { id: "notifications", label: "Notifications", make: |w| Box::new(notifications::NotificationsPage::new(w)) },
 ];
+
+/// Selects features from [`ALL_FEATURES`] by id, in the order given (unknown
+/// ids are skipped).
+pub fn features(ids: &[&str]) -> Vec<Feature> {
+    ids.iter().filter_map(|id| ALL_FEATURES.iter().find(|f| f.id == *id).copied()).collect()
+}
+
+/// An application-specific on/off switch shown on the Settings page after the
+/// features (e.g. Ada's "Mascot"). Stored as `key=1` / `key=0` in settings.txt;
+/// the application reads the value itself.
+#[derive(Clone, Copy)]
+pub struct Flag {
+    pub label: &'static str,
+    pub key: &'static str,
+    pub default_on: bool,
+}
 
 /// Settings key holding the comma-separated ids of disabled features.
 pub const DISABLED_KEY: &str = "disabled";
 
-/// Builds the pages of every enabled feature (disabled ones are never
-/// constructed, so their workers never start), with Settings last.
+/// Builds the pages of every enabled feature in `features` (disabled ones are
+/// never constructed, so their workers never start), with Settings last
+/// (listing `features` and `flags`).
 /// Pages already in `existing` (keyed by feature id) are reused, so toggling
 /// one feature does not reset the state of the others (e.g. a running timer).
 pub fn build(
     waker: Waker,
+    features: &[Feature],
+    flags: &[Flag],
     enabled: impl Fn(&str) -> bool,
     mut existing: Vec<(&'static str, Box<dyn Page>)>,
 ) -> Vec<(&'static str, Box<dyn Page>)> {
     let mut pages: Vec<(&'static str, Box<dyn Page>)> = Vec::new();
     let mut take = |id: &str| existing.iter().position(|(k, _)| *k == id).map(|i| existing.swap_remove(i).1);
-    for &(id, _) in FEATURES {
-        if !enabled(id) {
+    for feature in features {
+        if !enabled(feature.id) {
             continue;
         }
-        if let Some(page) = take(id) {
-            pages.push((id, page));
-            continue;
-        }
-        pages.push((id, match id {
-            "media" => Box::new(media::MediaPage::new(waker)),
-            "shelf" => Box::new(shelf::ShelfPage::new(waker)),
-            "todo" => Box::new(todo::TodoPage::new(waker)),
-            "calendar" => Box::new(calendar::CalendarPage::new(waker)),
-            "focus" => Box::new(focus::FocusPage::new(waker)),
-            "weather" => Box::new(weather::WeatherPage::new(waker)),
-            "football" => Box::new(football::FootballPage::new(waker)),
-            "system" => Box::new(system::SystemPage::new(waker)),
-            "claude" => Box::new(claude::ClaudePage::new(waker)),
-            "notifications" => Box::new(notifications::NotificationsPage::new(waker)),
-            _ => continue,
-        }));
+        let page = take(feature.id).unwrap_or_else(|| (feature.make)(waker));
+        pages.push((feature.id, page));
     }
-    let settings = take(SETTINGS_ID).unwrap_or_else(|| Box::new(settings::SettingsPage::new(waker)));
+    let settings = take(SETTINGS_ID)
+        .unwrap_or_else(|| Box::new(settings::SettingsPage::new(waker, features, flags)));
     pages.push((SETTINGS_ID, settings));
     pages
 }

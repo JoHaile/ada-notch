@@ -1,15 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod anim;
 mod droptarget;
-mod gfx;
-mod http;
 mod mascot;
-mod pages;
+mod notch_theme;
 mod shell;
-mod store;
-mod theme;
-mod worker;
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -18,6 +12,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 
 fn main() -> Result<()> {
+    ada_core::store::init("Ada");
     unsafe {
         let _mutex = CreateMutexW(None, true, w!("Local\\Ada.SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {

@@ -6,8 +6,8 @@
 //! Moods: Greeting ("Merhaba") -> LookingAround -> Sleeping (waves) ->
 //! Waking (on input, looks at the cursor) -> Hidden.
 
-use crate::anim::Spring;
-use crate::gfx::{Color, DrawCtx, Point, Rect, TextStyle};
+use ada_core::anim::Spring;
+use ada_core::gfx::{Color, DrawCtx, Point, Rect, TextStyle};
 use std::f32::consts::PI;
 
 /// Fluent Emoji 3D "waving hand" (MIT), 96x96 RGBA.

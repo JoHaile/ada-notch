@@ -14,7 +14,11 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::gfx::Color;
 
+/// Posted to the shell window when a worker has results: the shell must call
+/// `Page::poll` on every page.
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
+/// Posted to the shell window when [`send`] queued a command: the shell must
+/// call [`drain_commands`] and handle each [`ShellCmd`].
 pub const WM_APP_CMD: u32 = WM_APP + 3;
 
 #[derive(Clone, Copy)]
@@ -23,11 +27,15 @@ pub struct Waker {
 }
 
 impl Waker {
+    /// Creates the waker for the shell window. It also records the window as
+    /// the target of [`send`] / [`peek`] (process-wide, so create it with the
+    /// shell's main window before pages are built).
     pub fn new(hwnd: HWND) -> Self {
         SHELL_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
         Self { hwnd: hwnd.0 as isize }
     }
 
+    /// Posts `WM_APP_WAKE` to the shell window (callable from any thread).
     pub fn wake(&self) {
         unsafe {
             let _ = PostMessageW(HWND(self.hwnd as _), WM_APP_WAKE, WPARAM(0), LPARAM(0));
@@ -50,17 +58,22 @@ pub struct Peek {
     pub seconds: f32,
 }
 
-/// Requests to the shell that may come from any thread.
+/// Requests to the shell that may come from any thread. The shell receives
+/// them via [`drain_commands`] after `WM_APP_CMD`.
 pub enum ShellCmd {
+    /// Show a short message (see [`Peek`]); the shell decides how.
     Peek(Peek),
     /// Settings changed: re-read settings.txt and rebuild the page list.
     ReloadSettings,
 }
 
+/// Window that receives `WM_APP_CMD`; set by [`Waker::new`].
 static SHELL_HWND: AtomicIsize = AtomicIsize::new(0);
 static COMMANDS: Mutex<VecDeque<ShellCmd>> = Mutex::new(VecDeque::new());
 
-/// Queues a command for the shell (callable from any thread).
+/// Queues a command for the shell and posts `WM_APP_CMD` to its window
+/// (callable from any thread; the command waits in the queue until the shell
+/// window exists).
 pub fn send(cmd: ShellCmd) {
     if let Ok(mut q) = COMMANDS.lock() {
         q.push_back(cmd);

@@ -1010,7 +1010,7 @@ impl Page for MediaPage {
 
     fn draw_activity(&mut self, ctx: &mut DrawCtx, notch: Rect) {
         let Some(s) = &self.snap else { return };
-        let cy = notch.y + theme::COLLAPSED_H / 2.0;
+        let cy = notch.y + theme::notch::COLLAPSED_H / 2.0;
 
         let art = Rect::new(notch.x + 11.0, cy - 10.0, 20.0, 20.0);
         self.draw_art(ctx, art, 5.0);

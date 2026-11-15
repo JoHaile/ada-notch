@@ -19,14 +19,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::anim::Spring;
 use crate::droptarget::{self, DropData, DropHandler};
-use crate::gfx::{Align, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
 use crate::mascot::Mascot;
-use crate::pages::{self, Host, Mouse, Page};
-use crate::store;
-use crate::theme;
-use crate::worker::{self, Peek, ShellCmd, Waker, WM_APP_CMD, WM_APP_WAKE};
+use crate::notch_theme as theme;
+use ada_core::anim::Spring;
+use ada_core::gfx::{Align, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
+use ada_core::pages::{self, Host, Mouse, Page};
+use ada_core::store;
+use ada_core::worker::{self, Peek, ShellCmd, Waker, WM_APP_CMD, WM_APP_WAKE};
 
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -40,6 +40,11 @@ const MENU_EXIT: usize = 2;
 const MENU_MASCOT: usize = 3;
 const MENU_MINIMAL: usize = 4;
 const SETTINGS_FILE: &str = "settings.txt";
+/// Ada-specific switches listed after the features on the Settings page.
+const ADA_FLAGS: &[pages::Flag] = &[
+    pages::Flag { label: "Mascot", key: "mascot", default_on: true },
+    pages::Flag { label: "Minimal notch", key: "minimal", default_on: false },
+];
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Ada");
 
@@ -250,7 +255,7 @@ impl App {
             let off = self.disabled.clone();
             let old: Vec<(&'static str, Box<dyn Page>)> = self.page_ids.drain(..).zip(self.pages.drain(..)).collect();
             let (ids, built): (Vec<_>, Vec<_>) =
-                pages::build(self.waker, |id| !off.iter().any(|x| x == id), old).into_iter().unzip();
+                pages::build(self.waker, pages::ALL_FEATURES, ADA_FLAGS, |id| !off.iter().any(|x| x == id), old).into_iter().unzip();
             self.page_ids = ids;
             self.pages = built;
             // Stay on the same page if it still exists.

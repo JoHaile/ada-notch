@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -228,6 +229,17 @@ impl Resources {
     }
 }
 
+/// Set by [`prefer_software`].
+static SOFTWARE: AtomicBool = AtomicBool::new(false);
+
+/// Makes every [`Gfx`] created afterwards render with WARP (the CPU
+/// rasterizer) instead of the GPU. For shells whose surfaces are small (a
+/// taskbar pill, a card): it skips loading the GPU driver, which cuts private
+/// memory several times over and costs less CPU at these sizes.
+pub fn prefer_software(on: bool) {
+    SOFTWARE.store(on, Ordering::Relaxed);
+}
+
 pub struct Gfx {
     dc: ID2D1DeviceContext,
     swap: IDXGISwapChain1,
@@ -243,7 +255,7 @@ impl Gfx {
             let mut device: Option<ID3D11Device> = None;
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                if SOFTWARE.load(Ordering::Relaxed) { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE },
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,

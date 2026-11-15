@@ -1137,7 +1137,7 @@ impl Page for FootballPage {
 
     fn draw_activity(&mut self, ctx: &mut DrawCtx, notch: Rect) {
         let Some((_, ev)) = self.live() else { return };
-        let cy = notch.y + theme::COLLAPSED_H / 2.0;
+        let cy = notch.y + theme::notch::COLLAPSED_H / 2.0;
         let minute = minute_label(ev);
         let color = if minute == "HT" {
             theme::TEXT_DIM

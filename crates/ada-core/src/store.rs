@@ -1,16 +1,33 @@
-//! Plain-text persistence under %APPDATA%\Ada (settings and lists) and
-//! %LOCALAPPDATA%\Ada (caches and the file shelf).
+//! Plain-text persistence under %APPDATA%\<app> (settings and lists) and
+//! %LOCALAPPDATA%\<app> (caches and the file shelf). `<app>` is "Ada" unless
+//! the application calls [`init`].
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+const DEFAULT_APP_NAME: &str = "Ada";
+
+static APP_NAME: OnceLock<&'static str> = OnceLock::new();
+
+/// Sets the application folder name used under %APPDATA% / %LOCALAPPDATA%.
+/// Call once at startup, before any other `store` function; later calls are
+/// ignored. Defaults to "Ada" when never called.
+pub fn init(app_name: &'static str) {
+    let _ = APP_NAME.set(app_name);
+}
+
+fn app_name() -> &'static str {
+    APP_NAME.get().copied().unwrap_or(DEFAULT_APP_NAME)
+}
 
 fn dir_from_env(var: &str) -> PathBuf {
     let base = std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("Ada");
-    // One-time migration from the old app name.
-    if !dir.exists() {
+    let dir = base.join(app_name());
+    // One-time migration from Ada's old app name (only relevant to Ada itself).
+    if !dir.exists() && app_name() == DEFAULT_APP_NAME {
         let old = base.join("YESDEV");
         if old.exists() {
             let _ = fs::rename(&old, &dir);
