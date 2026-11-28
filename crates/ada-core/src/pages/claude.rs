@@ -18,6 +18,7 @@ const DEFAULT_USAGE_FILE: &str = "claude-usage.json";
 const SETTINGS_KEY: &str = "claude_usage_file";
 const STALE_MS: i64 = 6 * 3_600_000;
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const CARD_ACCENT: Color = Color::rgba(0.85, 0.47, 0.34, 1.0);
 
 #[derive(Clone, Copy)]
 struct WindowLimit {
@@ -132,28 +133,18 @@ impl Page for ClaudePage {
             }
         });
 
-        // The file only updates while Claude Code runs; a window whose reset time
-        // has passed is back to full even though the file still shows old usage.
-        let is_reset = |w: &Option<WindowLimit>| w.and_then(|w| w.resets_at).is_some_and(|t| t <= now_secs);
-        let current = |w: Option<WindowLimit>| {
-            if is_reset(&w) {
-                Some(WindowLimit { remaining: 100.0, resets_at: None })
-            } else {
-                w
-            }
-        };
-        let five_reset = if is_reset(&data.five_hour) {
+        let five_reset = if is_reset(data.five_hour, now_secs) {
             "window reset".to_string()
         } else {
             data.five_hour.and_then(|w| w.resets_at).map(|t| format_countdown(t, now_secs)).unwrap_or_default()
         };
-        let week_reset = if is_reset(&data.seven_day) {
+        let week_reset = if is_reset(data.seven_day, now_secs) {
             "window reset".to_string()
         } else {
             data.seven_day.and_then(|w| w.resets_at).map(|t| format_weekly_reset(t, offset_secs)).unwrap_or_default()
         };
-        let five_hour = current(data.five_hour);
-        let seven_day = current(data.seven_day);
+        let five_hour = current_window(data.five_hour, now_secs);
+        let seven_day = current_window(data.seven_day, now_secs);
 
         let gap = 12.0;
         let card_w = ((area.w - gap) / 2.0).max(0.0);
@@ -179,6 +170,99 @@ impl Page for ClaudePage {
             seven_day,
             &week_reset,
         );
+    }
+
+    fn card_accent(&self) -> Option<Color> {
+        Some(CARD_ACCENT)
+    }
+
+    fn draw_card(&mut self, ctx: &mut DrawCtx, area: Rect) {
+        ctx.push_clip(area);
+        let (header, rest) = area.split_top(18.0);
+        draw_claude_mark(ctx, Point { x: header.x + 8.0, y: header.y + header.h / 2.0 });
+        let title_x = header.x + 22.0;
+        ctx.text(
+            "Claude",
+            Rect::new(title_x, header.y, (header.right() - title_x).max(0.0), header.h),
+            TextStyle::new(12.5, Weight::Bold, theme::TEXT),
+        );
+
+        if let Some(data) = &self.data {
+            let now_secs = now_utc_ms() / 1_000;
+            let five_hour = current_window(data.five_hour, now_secs);
+            let seven_day = current_window(data.seven_day, now_secs);
+
+            let top_gap = 4.0;
+            let row_gap = 6.0;
+            let rows_y = rest.y + top_gap;
+            let row_h = ((rest.bottom() - rows_y - row_gap) / 2.0).max(0.0);
+            let row_5h = Rect::new(rest.x, rows_y, rest.w, row_h);
+            let row_week = Rect::new(rest.x, rows_y + row_h + row_gap, rest.w, row_h);
+            draw_card_row(ctx, row_5h, "5h", five_hour);
+            draw_card_row(ctx, row_week, "Week", seven_day);
+        } else {
+            ctx.text(
+                "No usage data",
+                rest,
+                TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM).align(Align::Center),
+            );
+        }
+        ctx.pop_clip();
+    }
+}
+
+// The file only updates while Claude Code runs; a window whose reset time
+// has passed is back to full even though the file still shows old usage.
+fn is_reset(w: Option<WindowLimit>, now_secs: i64) -> bool {
+    w.and_then(|w| w.resets_at).is_some_and(|t| t <= now_secs)
+}
+
+fn current_window(w: Option<WindowLimit>, now_secs: i64) -> Option<WindowLimit> {
+    if is_reset(w, now_secs) {
+        Some(WindowLimit { remaining: 100.0, resets_at: None })
+    } else {
+        w
+    }
+}
+
+fn draw_claude_mark(ctx: &mut DrawCtx, center: Point) {
+    for i in 0..12 {
+        let angle = (i as f32 + 0.5) * (std::f32::consts::TAU / 12.0);
+        let len = if i % 2 == 0 { 7.0 } else { 5.0 };
+        let (sin, cos) = angle.sin_cos();
+        let end = Point { x: center.x + cos * len, y: center.y + sin * len };
+        ctx.line(center, end, theme::TEXT, 2.0);
+    }
+}
+
+fn draw_card_row(ctx: &mut DrawCtx, row: Rect, label: &str, limit: Option<WindowLimit>) {
+    let bar_h = 4.0;
+    let bar = Rect::new(row.x, row.bottom() - bar_h, row.w, bar_h);
+    let text_h = (bar.y - row.y - 2.0).max(12.0);
+
+    ctx.text(
+        label,
+        Rect::new(row.x, row.y, (row.w - 40.0).max(0.0), text_h),
+        TextStyle::new(10.5, Weight::Medium, theme::TEXT_DIM),
+    );
+    let (pct_text, pct_color) = match limit {
+        Some(win) => (format!("{:.0}%", win.remaining.clamp(0.0, 100.0)), theme::TEXT),
+        None => ("—".to_string(), theme::TEXT_DIM),
+    };
+    ctx.text(
+        &pct_text,
+        Rect::new(row.x + 36.0, row.y, (row.w - 36.0).max(0.0), text_h),
+        TextStyle::new(13.0, Weight::Bold, pct_color).align(Align::Right),
+    );
+
+    let radius = bar_h / 2.0;
+    ctx.fill_rect(bar, radius, Color::rgba(1.0, 1.0, 1.0, 0.18));
+    if let Some(win) = limit {
+        let frac = (win.remaining / 100.0).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            let fill_w = (bar.w * frac).min(bar.w);
+            ctx.fill_rect(Rect::new(bar.x, bar.y, fill_w, bar.h), radius.min(fill_w * 0.5), theme::TEXT);
+        }
     }
 }
 

@@ -11,12 +11,14 @@
 
 mod calendar;
 mod claude;
+mod clipboard;
 mod focus;
 mod football;
 mod games;
 mod media;
 mod notifications;
 mod privacy;
+mod reminders;
 mod settings;
 mod shelf;
 mod system;
@@ -211,8 +213,10 @@ pub const ALL_FEATURES: &[Feature] = &[
     Feature { id: "media", label: "Media & lyrics", make: |w| Box::new(media::MediaPage::new(w)) },
     Feature { id: "shelf", label: "File shelf", make: |w| Box::new(shelf::ShelfPage::new(w)) },
     Feature { id: "todo", label: "Todo", make: |w| Box::new(todo::TodoPage::new(w)) },
+    Feature { id: "clipboard", label: "Clipboard history", make: |w| Box::new(clipboard::ClipboardPage::new(w)) },
     Feature { id: "calendar", label: "Calendar", make: |w| Box::new(calendar::CalendarPage::new(w)) },
     Feature { id: "focus", label: "Focus timer", make: |w| Box::new(focus::FocusPage::new(w)) },
+    Feature { id: "reminders", label: "Reminders", make: |w| Box::new(reminders::RemindersPage::new(w)) },
     Feature { id: "weather", label: "Weather", make: |w| Box::new(weather::WeatherPage::new(w)) },
     Feature { id: "football", label: "Football", make: |w| Box::new(football::FootballPage::new(w)) },
     Feature { id: "system", label: "System monitor", make: |w| Box::new(system::SystemPage::new(w)) },
@@ -238,18 +242,32 @@ pub struct Flag {
     pub default_on: bool,
 }
 
+/// An application-specific setting with several options, shown on the Settings
+/// page after the flags (e.g. "Background: Solid / Translucent / Glass").
+/// Stored as `key=<value>`; clicking the row selects the next option.
+#[derive(Clone, Copy)]
+pub struct Choice {
+    pub label: &'static str,
+    pub key: &'static str,
+    /// (stored value, label shown) pairs, in cycling order.
+    pub options: &'static [(&'static str, &'static str)],
+    /// Value used while the key is missing or unknown.
+    pub default: &'static str,
+}
+
 /// Settings key holding the comma-separated ids of disabled features.
 pub const DISABLED_KEY: &str = "disabled";
 
 /// Builds the pages of every enabled feature in `features` (disabled ones are
 /// never constructed, so their workers never start), with Settings last
-/// (listing `features` and `flags`).
+/// (listing `features`, `flags` and `choices`).
 /// Pages already in `existing` (keyed by feature id) are reused, so toggling
 /// one feature does not reset the state of the others (e.g. a running timer).
 pub fn build(
     waker: Waker,
     features: &[Feature],
     flags: &[Flag],
+    choices: &[Choice],
     enabled: impl Fn(&str) -> bool,
     mut existing: Vec<(&'static str, Box<dyn Page>)>,
 ) -> Vec<(&'static str, Box<dyn Page>)> {
@@ -263,7 +281,7 @@ pub fn build(
         pages.push((feature.id, page));
     }
     let settings = take(SETTINGS_ID)
-        .unwrap_or_else(|| Box::new(settings::SettingsPage::new(waker, features, flags)));
+        .unwrap_or_else(|| Box::new(settings::SettingsPage::new(waker, features, flags, choices)));
     pages.push((SETTINGS_ID, settings));
     pages
 }

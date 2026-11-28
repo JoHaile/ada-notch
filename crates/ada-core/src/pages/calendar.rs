@@ -4,7 +4,7 @@
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use crate::gfx::{Align, DrawCtx, Point, Rect, TextStyle, Weight};
+use crate::gfx::{Align, Color, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::pages::textfield::{Outcome, TextField};
 use crate::pages::{Host, Mouse, Page};
 use crate::store;
@@ -20,6 +20,7 @@ const EV_H: f32 = 16.0;
 const TIME_W: f32 = 46.0;
 const DEL_W: f32 = 20.0;
 const PILL_W: f32 = 30.0;
+const CARD_ACCENT: Color = Color::rgba(0.55, 0.38, 1.0, 1.0);
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const WEEKDAYS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
@@ -105,6 +106,11 @@ impl Date {
 fn local_today() -> Date {
     let st = unsafe { GetLocalTime() };
     Date { y: i32::from(st.wYear), m: u32::from(st.wMonth), d: u32::from(st.wDay) }
+}
+
+fn local_now_hhmm() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!("{:02}:{:02}", st.wHour, st.wMinute)
 }
 
 /// Accepts `H:MM` / `HH:MM` and returns it zero-padded.
@@ -223,6 +229,21 @@ impl CalendarPage {
 
     fn has_events(&self, date: Date) -> bool {
         self.events.iter().any(|e| e.date == date)
+    }
+
+    fn next_event_today(&self) -> Option<&Event> {
+        let now = local_now_hhmm();
+        let mut all_day = None;
+        for ev in self.events.iter().filter(|e| e.date == self.today) {
+            if ev.time.is_empty() {
+                if all_day.is_none() {
+                    all_day = Some(ev);
+                }
+            } else if ev.time.as_str() >= now.as_str() {
+                return Some(ev);
+            }
+        }
+        all_day
     }
 
     fn week_start(&self) -> Date {
@@ -508,5 +529,68 @@ impl Page for CalendarPage {
         }
         self.finish_edit(true);
         true
+    }
+
+    fn card_accent(&self) -> Option<Color> {
+        Some(CARD_ACCENT)
+    }
+
+    fn draw_card(&mut self, ctx: &mut DrawCtx, area: Rect) {
+        // Leave top-right ~76 x 22 free for the shell's weather summary.
+        let month = MONTHS[(self.today.m.clamp(1, 12) - 1) as usize];
+        ctx.text(
+            month,
+            Rect::new(area.x, area.y, (area.w - 76.0).max(0.0), 20.0),
+            TextStyle::new(14.0, Weight::Bold, theme::TEXT),
+        );
+
+        let strip_y = area.y + 23.0;
+        let strip_h = 35.0;
+        let cw = area.w / 5.0;
+        let pill_w = 28.0_f32.min((cw - 2.0).max(0.0));
+        let centered = |size, weight, color| TextStyle::new(size, weight, color).align(Align::Center);
+        for i in 0..5usize {
+            let offset = i as i64 - 2;
+            let date = self.today.add_days(offset);
+            let is_today = offset == 0;
+            let cell = Rect::new(area.x + i as f32 * cw, strip_y, cw, strip_h);
+            if is_today {
+                let pill = Rect::new(cell.x + (cw - pill_w) / 2.0, cell.y, pill_w, cell.h);
+                ctx.fill_rect(pill, 9.0, theme::TEXT);
+            }
+            let (letter_color, num_color, dot_color) = if is_today {
+                (theme::BG.with_alpha(0.6), theme::BG, theme::BG.with_alpha(0.7))
+            } else {
+                (theme::TEXT_DIM, theme::TEXT, theme::TEXT_DIM)
+            };
+            ctx.text(
+                WEEKDAYS[date.monday_index() as usize],
+                Rect::new(cell.x, cell.y + 2.0, cw, 11.0),
+                centered(9.0, Weight::Medium, letter_color),
+            );
+            ctx.text(
+                &date.d.to_string(),
+                Rect::new(cell.x, cell.y + 13.0, cw, 16.0),
+                centered(13.0, Weight::Semibold, num_color),
+            );
+            if self.has_events(date) {
+                ctx.fill_circle(Point { x: cell.center().x, y: cell.bottom() - 3.0 }, 1.5, dot_color);
+            }
+        }
+
+        let bottom = Rect::new(area.x, area.bottom() - 15.0, area.w, 15.0);
+        match self.next_event_today() {
+            Some(ev) => {
+                let line = if ev.time.is_empty() {
+                    ev.title.clone()
+                } else {
+                    format!("{} {}", ev.time, ev.title)
+                };
+                ctx.text(&line, bottom, TextStyle::new(11.5, Weight::Medium, theme::TEXT));
+            }
+            None => {
+                ctx.text("Nothing for today", bottom, TextStyle::new(11.5, Weight::Regular, theme::TEXT_DIM));
+            }
+        }
     }
 }

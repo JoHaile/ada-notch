@@ -50,6 +50,7 @@ const GLYPH_PREV: &str = "\u{E892}";
 const GLYPH_NEXT: &str = "\u{E893}";
 const GLYPH_PLAY: &str = "\u{E768}";
 const GLYPH_PAUSE: &str = "\u{E769}";
+const CARD_ACCENT: Color = Color::rgba(0.93, 0.30, 0.62, 1.0);
 
 // ---------------------------------------------------------------------------
 // Shared data between the page, the worker and the ticker
@@ -705,6 +706,34 @@ fn layout(area: Rect) -> Layout {
     }
 }
 
+struct CardLayout {
+    art: Rect,
+    title: Rect,
+    artist: Rect,
+    prev: Rect,
+    play: Rect,
+    next: Rect,
+    bar: Rect,
+}
+
+fn card_layout(area: Rect) -> CardLayout {
+    let art_size = 56.0_f32.min(area.h);
+    let art = Rect::new(area.x, area.y + (area.h - art_size) / 2.0, art_size, art_size);
+    let bx = art.right() + 10.0;
+    let bw = (area.right() - bx).max(0.0);
+    let btn_y = area.y + 42.0;
+    let btn = |x: f32| Rect::new(x, btn_y, 22.0, 22.0);
+    CardLayout {
+        art,
+        title: Rect::new(bx, area.y + 3.0, bw, 18.0),
+        artist: Rect::new(bx, area.y + 21.0, bw, 15.0),
+        prev: btn(bx),
+        play: btn(bx + 24.0),
+        next: btn(bx + 48.0),
+        bar: Rect::new(bx, area.bottom() - 5.0, bw, 2.5),
+    }
+}
+
 pub struct MediaPage {
     rx: Receiver<Msg>,
     cmd_tx: Sender<Cmd>,
@@ -830,6 +859,22 @@ impl MediaPage {
             Some(Hit::Next)
         } else if l.art.contains(p) {
             Some(Hit::Art)
+        } else {
+            None
+        }
+    }
+
+    fn card_hit(&self, p: Point, area: Rect) -> Option<Hit> {
+        if !self.has_track() {
+            return None;
+        }
+        let l = card_layout(area);
+        if l.play.contains(p) {
+            Some(Hit::Play)
+        } else if l.prev.contains(p) {
+            Some(Hit::Prev)
+        } else if l.next.contains(p) {
+            Some(Hit::Next)
         } else {
             None
         }
@@ -1150,6 +1195,91 @@ impl Page for MediaPage {
 
     fn activity_animating(&self) -> bool {
         self.snap.as_ref().is_some_and(|s| s.playing)
+    }
+
+    fn card_accent(&self) -> Option<Color> {
+        Some(self.tint().unwrap_or(CARD_ACCENT))
+    }
+
+    fn draw_card(&mut self, ctx: &mut DrawCtx, area: Rect) {
+        self.shared.touch();
+        let s = match &self.snap {
+            Some(s) if self.has_track() => s,
+            _ => {
+                ctx.text(
+                    GLYPH_MUSIC,
+                    Rect::new(area.x, area.y + 12.0, area.w, 28.0),
+                    TextStyle::icon(22.0, theme::TEXT_FAINT),
+                );
+                ctx.text(
+                    "Nothing playing",
+                    Rect::new(area.x, area.y + 42.0, area.w, 20.0),
+                    TextStyle::new(12.5, Weight::Medium, theme::TEXT_DIM).align(Align::Center),
+                );
+                return;
+            }
+        };
+        let l = card_layout(area);
+        let pos = s.position_now();
+
+        let accent = self.tint().unwrap_or(CARD_ACCENT);
+        let corner = Color::rgba(accent.r * 0.42, accent.g * 0.42, accent.b * 0.42, 1.0);
+        self.draw_art(ctx, l.art, 10.0, corner);
+
+        ctx.text(
+            if s.title.is_empty() { "Unknown title" } else { &s.title },
+            l.title,
+            TextStyle::new(13.0, Weight::Bold, theme::TEXT),
+        );
+        let artist = if s.artist.is_empty() { source_label(&s.source) } else { s.artist.clone() };
+        ctx.text(&artist, l.artist, TextStyle::new(11.5, Weight::Regular, theme::TEXT_DIM));
+
+        self.draw_button(ctx, l.prev, Hit::Prev, GLYPH_PREV, 11.0);
+        self.draw_button(ctx, l.play, Hit::Play, if s.playing { GLYPH_PAUSE } else { GLYPH_PLAY }, 14.0);
+        self.draw_button(ctx, l.next, Hit::Next, GLYPH_NEXT, 11.0);
+
+        if s.duration > 0.0 {
+            ctx.fill_rect(l.bar, 1.25, theme::TEXT.with_alpha(0.22));
+            let frac = (pos / s.duration).clamp(0.0, 1.0);
+            if frac > 0.0 {
+                ctx.fill_rect(Rect::new(l.bar.x, l.bar.y, (l.bar.w * frac).max(2.5), l.bar.h), 1.25, theme::TEXT);
+            }
+        }
+    }
+
+    fn on_card_mouse(&mut self, ev: Mouse, area: Rect) -> Option<bool> {
+        match ev {
+            Mouse::Move(p) => {
+                let hit = self.card_hit(p, area);
+                let changed = hit != self.hover;
+                self.hover = hit;
+                if changed {
+                    Some(true)
+                } else if hit.is_some() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Mouse::Leave => self.hover.take().is_some().then_some(true),
+            Mouse::Down(p) | Mouse::DoubleClick(p) => match self.card_hit(p, area) {
+                Some(Hit::Play) => {
+                    let _ = self.cmd_tx.send(Cmd::Toggle);
+                    self.toggle_optimistic();
+                    Some(true)
+                }
+                Some(Hit::Prev) => {
+                    let _ = self.cmd_tx.send(Cmd::Prev);
+                    Some(true)
+                }
+                Some(Hit::Next) => {
+                    let _ = self.cmd_tx.send(Cmd::Next);
+                    Some(true)
+                }
+                _ => None,
+            },
+            Mouse::Up(_) | Mouse::Wheel(_, _) => None,
+        }
     }
 }
 

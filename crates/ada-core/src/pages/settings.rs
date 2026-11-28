@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::gfx::{DrawCtx, Point, Rect, TextStyle, Weight};
-use crate::pages::{self, Feature, Flag, Host, Mouse, Page};
+use crate::gfx::{Align, DrawCtx, Point, Rect, TextStyle, Weight};
+use crate::pages::{self, Choice, Feature, Flag, Host, Mouse, Page};
 use crate::store;
 use crate::theme;
 use crate::worker::{self, ShellCmd, Waker};
@@ -22,6 +22,9 @@ const SWITCH_W: f32 = 26.0;
 const SWITCH_H: f32 = 14.0;
 const SWITCH_R: f32 = 7.0;
 const KNOB_R: f32 = 5.0;
+const PILL_H: f32 = 16.0;
+const PILL_R: f32 = 8.0;
+const PILL_PAD_X: f32 = 7.0;
 
 /// Preserves scroll position when `ReloadSettings` recreates `SettingsPage`.
 static LAST_SCROLL: AtomicU32 = AtomicU32::new(0);
@@ -30,6 +33,11 @@ static LAST_SCROLL: AtomicU32 = AtomicU32::new(0);
 enum Kind {
     Feature(&'static str),
     Flag { key: &'static str, default_on: bool },
+    Choice {
+        key: &'static str,
+        options: &'static [(&'static str, &'static str)],
+        default: &'static str,
+    },
 }
 
 struct Row {
@@ -44,7 +52,26 @@ fn is_row_on(map: &BTreeMap<String, String>, kind: Kind) -> bool {
             .is_some_and(|v| v.split(',').any(|x| x.trim() == id)),
         Kind::Flag { key, default_on: true } => map.get(key).map_or(true, |v| v != "0"),
         Kind::Flag { key, default_on: false } => map.get(key).is_some_and(|v| v == "1"),
+        Kind::Choice { .. } => false,
     }
+}
+
+fn choice_current<'a>(
+    map: &BTreeMap<String, String>,
+    key: &str,
+    options: &'a [(&'static str, &'static str)],
+    default: &'static str,
+) -> (&'a str, &'a str) {
+    if let Some(val) = map.get(key) {
+        if let Some(&(k, lbl)) = options.iter().find(|&&(k, _)| k == val.as_str()) {
+            return (k, lbl);
+        }
+    }
+    options
+        .iter()
+        .find(|&&(k, _)| k == default)
+        .copied()
+        .unwrap_or((default, default))
 }
 
 pub struct SettingsPage {
@@ -60,13 +87,19 @@ pub struct SettingsPage {
 }
 
 impl SettingsPage {
-    pub fn new(_waker: Waker, features: &[Feature], flags: &[Flag]) -> Self {
-        let mut rows = Vec::with_capacity(features.len() + flags.len());
+    pub fn new(_waker: Waker, features: &[Feature], flags: &[Flag], choices: &[Choice]) -> Self {
+        let mut rows = Vec::with_capacity(features.len() + flags.len() + choices.len());
         for f in features {
             rows.push(Row { label: f.label, kind: Kind::Feature(f.id) });
         }
         for f in flags {
             rows.push(Row { label: f.label, kind: Kind::Flag { key: f.key, default_on: f.default_on } });
+        }
+        for c in choices {
+            rows.push(Row {
+                label: c.label,
+                kind: Kind::Choice { key: c.key, options: c.options, default: c.default },
+            });
         }
 
         let saved = f32::from_bits(LAST_SCROLL.load(Ordering::Relaxed));
@@ -122,39 +155,57 @@ impl SettingsPage {
 
     fn toggle(&mut self, index: usize) {
         let Some(row) = self.rows.get(index) else { return };
-        let next_on = !is_row_on(&self.map, row.kind);
         let kind = row.kind;
-
-        let mut map = store::read_kv(FILE);
-        match kind {
-            Kind::Feature(id) => {
-                let mut disabled: Vec<String> = map
-                    .get(pages::DISABLED_KEY)
-                    .map(|v| {
-                        v.split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if next_on {
-                    disabled.retain(|x| x != id);
-                } else if !disabled.iter().any(|x| x == id) {
-                    disabled.push(id.to_string());
-                }
-                if disabled.is_empty() {
-                    map.remove(pages::DISABLED_KEY);
-                } else {
-                    map.insert(pages::DISABLED_KEY.to_string(), disabled.join(","));
-                }
-            }
-            Kind::Flag { key, .. } => {
-                map.insert(key.to_string(), if next_on { "1" } else { "0" }.to_string());
+        if let Kind::Choice { options, .. } = kind {
+            if options.is_empty() {
+                return;
             }
         }
-        let _ = store::write_kv(FILE, &map);
-        self.map = map;
-        worker::send(ShellCmd::ReloadSettings);
+
+        let mut updated = BTreeMap::new();
+        let result = store::update_kv(FILE, |map| {
+            match kind {
+                Kind::Feature(id) => {
+                    let next_on = !is_row_on(&self.map, kind);
+                    let mut disabled: Vec<String> = map
+                        .get(pages::DISABLED_KEY)
+                        .map(|v| {
+                            v.split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if next_on {
+                        disabled.retain(|x| x != id);
+                    } else if !disabled.iter().any(|x| x == id) {
+                        disabled.push(id.to_string());
+                    }
+                    if disabled.is_empty() {
+                        map.remove(pages::DISABLED_KEY);
+                    } else {
+                        map.insert(pages::DISABLED_KEY.to_string(), disabled.join(","));
+                    }
+                }
+                Kind::Flag { key, .. } => {
+                    let next_on = !is_row_on(&self.map, kind);
+                    map.insert(key.to_string(), if next_on { "1" } else { "0" }.to_string());
+                }
+                Kind::Choice { key, options, default } => {
+                    let (cur, _) = choice_current(&self.map, key, options, default);
+                    let next_idx = options
+                        .iter()
+                        .position(|&(k, _)| k == cur)
+                        .map_or(0, |i| (i + 1) % options.len());
+                    map.insert(key.to_string(), options[next_idx].0.to_string());
+                }
+            }
+            updated.clone_from(map);
+        });
+        if result.is_ok() {
+            self.map = updated;
+            worker::send(ShellCmd::ReloadSettings);
+        }
     }
 }
 
@@ -177,19 +228,39 @@ impl Page for SettingsPage {
             if self.hover == Some(i) {
                 ctx.fill_rect(r, ROW_RADIUS, theme::CARD);
             }
-            let on = is_row_on(&self.map, row.kind);
-            let track = Rect::new(
-                r.right() - PAD_X - SWITCH_W,
-                r.y + (ROW_H - SWITCH_H) / 2.0,
-                SWITCH_W,
-                SWITCH_H,
-            );
-            ctx.fill_rect(track, SWITCH_R, if on { theme::ACCENT } else { theme::CARD_HOVER });
-            let knob_x = if on { track.right() - SWITCH_R } else { track.x + SWITCH_R };
-            ctx.fill_circle(Point { x: knob_x, y: track.center().y }, KNOB_R, theme::TEXT);
+            let right_x = match row.kind {
+                Kind::Feature(_) | Kind::Flag { .. } => {
+                    let on = is_row_on(&self.map, row.kind);
+                    let track = Rect::new(
+                        r.right() - PAD_X - SWITCH_W,
+                        r.y + (ROW_H - SWITCH_H) / 2.0,
+                        SWITCH_W,
+                        SWITCH_H,
+                    );
+                    ctx.fill_rect(track, SWITCH_R, if on { theme::ACCENT } else { theme::CARD_HOVER });
+                    let knob_x = if on { track.right() - SWITCH_R } else { track.x + SWITCH_R };
+                    ctx.fill_circle(Point { x: knob_x, y: track.center().y }, KNOB_R, theme::TEXT);
+                    track.x
+                }
+                Kind::Choice { key, options, default } => {
+                    let (_, pill_label) = choice_current(&self.map, key, options, default);
+                    let pill_style = TextStyle::new(11.0, Weight::Semibold, theme::ACCENT).align(Align::Center);
+                    let max_w = (r.w - 2.0 * PAD_X).max(0.0);
+                    let pill_w = (ctx.measure_text(pill_label, &pill_style) + PILL_PAD_X * 2.0).min(max_w);
+                    let pill = Rect::new(
+                        r.right() - PAD_X - pill_w,
+                        r.y + (ROW_H - PILL_H) / 2.0,
+                        pill_w,
+                        PILL_H,
+                    );
+                    ctx.fill_rect(pill, PILL_R, theme::ACCENT.with_alpha(0.22));
+                    ctx.text(pill_label, pill, pill_style);
+                    pill.x
+                }
+            };
 
             let label_x = r.x + PAD_X;
-            let label_w = (track.x - LABEL_GAP - label_x).max(0.0);
+            let label_w = (right_x - LABEL_GAP - label_x).max(0.0);
             let label_rect = Rect::new(label_x, r.y, label_w, ROW_H);
             ctx.text(row.label, label_rect, TextStyle::new(12.0, Weight::Regular, theme::TEXT));
         }

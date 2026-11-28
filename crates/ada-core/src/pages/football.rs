@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use crate::gfx::{Align, Color, DrawCtx, Rect, TextStyle, Weight};
+use crate::gfx::{Align, Color, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::http;
 use crate::pages::{Activity, Page};
 use crate::store;
@@ -59,6 +59,7 @@ const ACTIVITY_WIDTH: f32 = 200.0;
 const PEEK_SECONDS: f32 = 6.0;
 const GLYPH_BALL: &str = "\u{26BD}";
 const GLYPH_FLAG: &str = "\u{1F3C1}";
+const CARD_ACCENT: Color = Color::rgba(0.16, 0.72, 0.36, 1.0);
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 // ---------------------------------------------------------------------------
@@ -555,6 +556,12 @@ fn fmt_day_time(ts: i64, now: i64, offset: i64) -> String {
     } else {
         format!("{} {clock}", DAYS[(day + 4).rem_euclid(7) as usize])
     }
+}
+
+/// "19:00" (local time).
+fn fmt_clock(ts: i64, offset: i64) -> String {
+    let secs = (ts + offset).rem_euclid(86_400);
+    format!("{:02}:{:02}", secs / 3_600, (secs / 60) % 60)
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,6 +1169,158 @@ impl Page for FootballPage {
             left,
             TextStyle::new(12.0, Weight::Bold, theme::TEXT),
         );
+    }
+
+    fn card_accent(&self) -> Option<Color> {
+        Some(CARD_ACCENT)
+    }
+
+    fn draw_card(&mut self, ctx: &mut DrawCtx, area: Rect) {
+        ctx.push_clip(area);
+        let (header, rest) = area.split_top(18.0);
+        ctx.text(
+            GLYPH_BALL,
+            Rect::new(header.x, header.y, 16.0, header.h),
+            TextStyle::emoji(12.0),
+        );
+        let title_x = header.x + 18.0;
+        let title_style = TextStyle::new(12.5, Weight::Bold, theme::TEXT);
+
+        let match_info = match &self.state {
+            Load::Ready(snap) => shown(snap).map(|(ev, kind)| (snap, ev, kind)),
+            Load::Loading | Load::Failed => None,
+        };
+
+        if let Some((snap, ev, kind)) = match_info {
+            let (now, offset) = (unix_now(), local_offset_secs());
+            let is_live = kind == Shown::Live;
+            let (status, status_style) = match kind {
+                Shown::Live => {
+                    let minute = minute_label(ev);
+                    let text = if minute == "HT" {
+                        "HT".to_string()
+                    } else if minute.is_empty() {
+                        "LIVE".to_string()
+                    } else {
+                        format!("LIVE {minute}")
+                    };
+                    (
+                        text,
+                        TextStyle::new(10.5, Weight::Semibold, theme::TEXT).align(Align::Right),
+                    )
+                }
+                Shown::Last => (
+                    "FT".to_string(),
+                    TextStyle::new(10.5, Weight::Semibold, theme::TEXT_DIM).align(Align::Right),
+                ),
+                Shown::Next => (
+                    fmt_day_time(ev.ts, now, offset),
+                    TextStyle::new(10.5, Weight::Medium, theme::TEXT_DIM).align(Align::Right),
+                ),
+            };
+
+            let max_status_w = (header.w * 0.58).max(0.0);
+            let status_w = (ctx.measure_text(&status, &status_style) + 2.0).min(max_status_w);
+            let dot_space = if is_live { 10.0 } else { 0.0 };
+            let title_w = (header.right() - status_w - dot_space - 4.0 - title_x).max(0.0);
+            let title = snap.name.as_deref().unwrap_or("Football");
+            ctx.text(
+                title,
+                Rect::new(title_x, header.y, title_w, header.h),
+                title_style,
+            );
+
+            if is_live {
+                let dot_x = header.right() - status_w - 4.0;
+                if dot_x >= title_x {
+                    ctx.fill_circle(
+                        Point {
+                            x: dot_x,
+                            y: header.center().y,
+                        },
+                        3.0,
+                        theme::DANGER,
+                    );
+                }
+            }
+            ctx.text(
+                &status,
+                Rect::new(header.right() - status_w, header.y, status_w, header.h),
+                status_style,
+            );
+
+            match kind {
+                Shown::Live | Shown::Last => {
+                    let score = scoreline(ev);
+                    let mut score_style =
+                        TextStyle::new(18.0, Weight::Bold, theme::TEXT).align(Align::Center);
+                    let mut score_w = ctx.measure_text(&score, &score_style);
+                    if score_w > area.w {
+                        score_style =
+                            TextStyle::new(15.5, Weight::Bold, theme::TEXT).align(Align::Center);
+                        score_w = ctx.measure_text(&score, &score_style);
+                    }
+                    let mid = Rect::new(area.x, area.y + 21.0, area.w, 36.0);
+                    let crest_size = 18.0;
+                    if let (Some(home_png), Some(away_png)) =
+                        (snap.crests.get(&ev.home.id), snap.crests.get(&ev.away.id))
+                    {
+                        let total_w = score_w + 2.0 * (crest_size + 6.0);
+                        if total_w <= mid.w {
+                            let cy = mid.y + (mid.h - crest_size) / 2.0;
+                            let left_x = mid.center().x - total_w / 2.0;
+                            let right_x = left_x + total_w - crest_size;
+                            draw_crest(
+                                ctx,
+                                Rect::new(left_x, cy, crest_size, crest_size),
+                                &ev.home,
+                                Some(home_png),
+                            );
+                            draw_crest(
+                                ctx,
+                                Rect::new(right_x, cy, crest_size, crest_size),
+                                &ev.away,
+                                Some(away_png),
+                            );
+                        }
+                    }
+                    ctx.text(&score, mid, score_style);
+                }
+                Shown::Next => {
+                    let matchup = format!("{} vs {}", ev.home.abbr, ev.away.abbr);
+                    ctx.text(
+                        &matchup,
+                        Rect::new(area.x, area.y + 20.0, area.w, 16.0),
+                        TextStyle::new(12.5, Weight::Semibold, theme::TEXT).align(Align::Center),
+                    );
+                    ctx.text(
+                        &fmt_clock(ev.ts, offset),
+                        Rect::new(area.x, area.y + 36.0, area.w, 22.0),
+                        TextStyle::new(18.0, Weight::Bold, theme::TEXT).align(Align::Center),
+                    );
+                }
+            }
+
+            let bottom = Rect::new(area.x, area.bottom() - 15.0, area.w, 15.0);
+            ctx.text(
+                league_name(ev.league),
+                bottom,
+                TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM),
+            );
+        } else {
+            let title = self.title();
+            ctx.text(
+                &title,
+                Rect::new(title_x, header.y, (header.right() - title_x).max(0.0), header.h),
+                title_style,
+            );
+            ctx.text(
+                "No match data",
+                rest,
+                TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM).align(Align::Center),
+            );
+        }
+        ctx.pop_clip();
     }
 }
 

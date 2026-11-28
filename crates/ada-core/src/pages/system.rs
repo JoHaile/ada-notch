@@ -10,6 +10,8 @@ use crate::theme;
 use crate::worker::Waker;
 
 const SPARK_CAP: usize = 60;
+const CARD_SPARK: usize = 40;
+const CARD_ACCENT: Color = Color::rgba(0.10, 0.85, 0.65, 1.0);
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 #[derive(Clone, Copy)]
@@ -183,6 +185,66 @@ impl Page for SystemPage {
             &ram_line,
             Rect::new(inner.x, inner.bottom() - 15.0, inner.w, 15.0),
             TextStyle::new(11.5, Weight::Medium, theme::TEXT_DIM),
+        );
+    }
+
+    fn card_accent(&self) -> Option<Color> {
+        Some(CARD_ACCENT)
+    }
+
+    fn draw_card(&mut self, ctx: &mut DrawCtx, area: Rect) {
+        ctx.text(
+            "CPU",
+            Rect::new(area.x, area.y + 4.0, 44.0, 16.0),
+            TextStyle::new(11.0, Weight::Semibold, theme::TEXT_DIM),
+        );
+        let (cpu_text, cpu_col) = match self.cpu_pct {
+            Some(p) => (format!("{:.0}%", p.clamp(0.0, 100.0)), theme::TEXT),
+            None => ("—".to_string(), theme::TEXT_DIM),
+        };
+        ctx.text(
+            &cpu_text,
+            Rect::new(area.x + 36.0, area.y, (area.w - 36.0).max(0.0), 24.0),
+            TextStyle::new(20.0, Weight::Bold, cpu_col).align(Align::Right),
+        );
+
+        let chart = Rect::new(area.x, area.y + 30.0, area.w, (area.h - 48.0).max(8.0));
+        ctx.line(
+            Point { x: chart.x, y: chart.bottom() },
+            Point { x: chart.right(), y: chart.bottom() },
+            theme::TEXT.with_alpha(0.18),
+            1.0,
+        );
+        let count = self.len.min(CARD_SPARK);
+        let start = self.len - count;
+        if count == 1 {
+            let y = chart.bottom() - (self.sample_at(start) / 100.0).clamp(0.0, 1.0) * chart.h;
+            ctx.line(Point { x: chart.x, y }, Point { x: chart.right(), y }, theme::TEXT, 1.5);
+        } else if count >= 2 {
+            let step = chart.w / (CARD_SPARK - 1) as f32;
+            let point_for = |i: usize| {
+                let s = self.sample_at(start + i);
+                Point {
+                    x: chart.right() - (count - 1 - i) as f32 * step,
+                    y: chart.bottom() - (s / 100.0).clamp(0.0, 1.0) * chart.h,
+                }
+            };
+            let mut prev = point_for(0);
+            for i in 1..count {
+                let cur = point_for(i);
+                ctx.line(prev, cur, theme::TEXT, 1.5);
+                prev = cur;
+            }
+        }
+
+        let ram_text = match self.ram {
+            Some(r) => format!("RAM {:.0}%", r.percent.clamp(0.0, 100.0)),
+            None => "RAM —".to_string(),
+        };
+        ctx.text(
+            &ram_text,
+            Rect::new(area.x, area.bottom() - 14.0, area.w, 14.0),
+            TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM),
         );
     }
 }

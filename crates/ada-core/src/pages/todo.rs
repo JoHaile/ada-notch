@@ -2,7 +2,7 @@
 //! (one task per line, `0|title` or `1|title`, 1 = done).
 
 
-use crate::gfx::{Align, DrawCtx, Point, Rect, TextStyle, Weight};
+use crate::gfx::{Align, Color, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::pages::{Host, Mouse, Page};
 use crate::store;
 use crate::theme;
@@ -18,6 +18,7 @@ const COUNTER_W: f32 = 52.0;
 /// Width of the checkbox column and of the delete button column in a row.
 const SIDE_W: f32 = 22.0;
 const ADD_ICON_W: f32 = 26.0;
+const CARD_ACCENT: Color = Color::rgba(0.95, 0.35, 0.45, 1.0);
 
 struct Task {
     done: bool,
@@ -358,5 +359,50 @@ impl Page for TodoPage {
         }
         self.finish_edit(true);
         true
+    }
+
+    fn card_accent(&self) -> Option<Color> {
+        Some(CARD_ACCENT)
+    }
+
+    fn draw_card(&mut self, ctx: &mut DrawCtx, area: Rect) {
+        ctx.push_clip(area);
+        let (header, rest) = area.split_top(18.0);
+        let open_count = self.tasks.iter().filter(|t| !t.done).count();
+
+        ctx.text("\u{E73A}", Rect::new(header.x, header.y, 15.0, header.h), TextStyle::icon(12.0, theme::TEXT));
+        let title_x = header.x + 18.0;
+        let count_w = 32.0;
+        ctx.text(
+            "Todo",
+            Rect::new(title_x, header.y, (header.right() - count_w - 4.0 - title_x).max(0.0), header.h),
+            TextStyle::new(12.5, Weight::Bold, theme::TEXT),
+        );
+        ctx.text(
+            &open_count.to_string(),
+            Rect::new(header.right() - count_w, header.y, count_w, header.h),
+            TextStyle::new(12.0, Weight::Semibold, theme::TEXT_DIM).align(Align::Right),
+        );
+
+        if open_count == 0 {
+            ctx.text(
+                "All done",
+                rest,
+                TextStyle::new(12.0, Weight::Medium, theme::TEXT_DIM).align(Align::Center),
+            );
+        } else {
+            let top_gap = 6.0;
+            let row_gap = 4.0;
+            let row_h = ((rest.h - top_gap - row_gap) / 2.0).clamp(16.0, 22.0);
+            for (idx, task) in self.tasks.iter().filter(|t| !t.done).take(2).enumerate() {
+                let y = rest.y + top_gap + idx as f32 * (row_h + row_gap);
+                let row = Rect::new(rest.x, y, rest.w, row_h);
+                let bullet = Point { x: row.x + 5.0, y: row.y + row.h / 2.0 };
+                ctx.stroke_circle(bullet, 3.5, theme::TEXT_DIM, 1.4);
+                let text_rect = Rect::new(row.x + 14.0, row.y, (row.w - 14.0).max(0.0), row.h);
+                ctx.text(&task.title, text_rect, TextStyle::new(12.0, Weight::Medium, theme::TEXT));
+            }
+        }
+        ctx.pop_clip();
     }
 }

@@ -10,7 +10,7 @@ pub const COLLAPSED_W: f32 = 150.0;
 pub const EXPANDED_W: f32 = 420.0;
 pub const EXPANDED_H: f32 = 140.0;
 /// Width of the expanded panel while the Overview page (cards) is shown.
-pub const OVERVIEW_W: f32 = 620.0;
+pub const OVERVIEW_W: f32 = 680.0;
 /// Overview layout: side inset of the card row, gap between cards, corner radius.
 pub const CARD_INSET: f32 = 14.0;
 pub const CARD_GAP: f32 = 8.0;
@@ -34,7 +34,7 @@ pub const SIZE_DAMPING: f32 = 19.0;
 pub const PAGE_SLIDE: f32 = 90.0;
 
 /// Window size: room for the ears and spring overshoot.
-pub const WINDOW_W: f32 = 720.0;
+pub const WINDOW_W: f32 = 780.0;
 pub const WINDOW_H: f32 = 190.0;
 
 pub const HEADER_H: f32 = 30.0;

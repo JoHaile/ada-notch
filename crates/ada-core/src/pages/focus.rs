@@ -23,6 +23,11 @@ const ACTIVITY_PRIORITY: u8 = 20;
 const ACTIVITY_WIDTH: f32 = 200.0;
 const PEEK_SECONDS: f32 = 6.0;
 const TOMATO: &str = "\u{1F345}";
+const GLYPH_TIMER: &str = "\u{E916}";
+const GLYPH_PLAY: &str = "\u{E768}";
+const GLYPH_PAUSE: &str = "\u{E769}";
+const CARD_ACCENT: Color = Color::rgba(1.0, 0.55, 0.15, 1.0);
+const CARD_BTN_SIZE: f32 = 26.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -136,6 +141,24 @@ fn format_mm_ss(rem: Duration, max_secs: u64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+struct CardLayout {
+    header: Rect,
+    time: Rect,
+    play: Rect,
+    bar: Rect,
+}
+
+fn card_layout(area: Rect) -> CardLayout {
+    let (header, _) = area.split_top(18.0);
+    let bar_h = 3.5;
+    let bar = Rect::new(area.x, area.bottom() - bar_h, area.w, bar_h);
+    let mid_h = (bar.y - header.bottom()).max(0.0);
+    let play_y = header.bottom() + (mid_h - CARD_BTN_SIZE).max(0.0) / 2.0;
+    let play = Rect::new(area.right() - CARD_BTN_SIZE, play_y, CARD_BTN_SIZE, CARD_BTN_SIZE);
+    let time = Rect::new(area.x, header.bottom(), (play.x - 6.0 - area.x).max(0.0), mid_h);
+    CardLayout { header, time, play, bar }
+}
+
 pub struct FocusPage {
     waker: Waker,
     state: State,
@@ -144,6 +167,7 @@ pub struct FocusPage {
     date: LocalDate,
     buttons: [Rect; 3],
     hover: Option<Btn>,
+    card_hover: bool,
 }
 
 impl FocusPage {
@@ -164,6 +188,7 @@ impl FocusPage {
             date,
             buttons: [Rect::default(); 3],
             hover: None,
+            card_hover: false,
         };
         if kv.contains_key("date") && kv.get("date").map(String::as_str) != Some(today_str.as_str()) {
             page.save();
@@ -431,6 +456,74 @@ impl Page for FocusPage {
                 Rect::new(mid_x, notch.y, mid_w, notch.h),
                 TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM).align(Align::Center),
             );
+        }
+    }
+
+    fn card_accent(&self) -> Option<Color> {
+        Some(CARD_ACCENT)
+    }
+
+    fn draw_card(&mut self, ctx: &mut DrawCtx, area: Rect) {
+        ctx.push_clip(area);
+        let l = card_layout(area);
+        let (phase, rem, running) = match self.state {
+            State::Idle => (Phase::Focus, Phase::Focus.duration(), false),
+            State::Running { phase, ends_at } => (phase, ends_at.saturating_duration_since(Instant::now()), true),
+            State::Paused { phase, remaining } => (phase, remaining, false),
+        };
+        let total = phase.duration();
+
+        ctx.text(GLYPH_TIMER, Rect::new(l.header.x, l.header.y, 15.0, l.header.h), TextStyle::icon(12.0, theme::TEXT));
+        let title_x = l.header.x + 18.0;
+        ctx.text(
+            phase.short_label(),
+            Rect::new(title_x, l.header.y, (l.header.right() - title_x).max(0.0), l.header.h),
+            TextStyle::new(12.5, Weight::Bold, theme::TEXT),
+        );
+
+        let time_str = format_mm_ss(rem, total.as_secs());
+        ctx.text(&time_str, l.time, TextStyle::new(22.0, Weight::Bold, theme::TEXT));
+
+        let btn_bg = Color::rgba(1.0, 1.0, 1.0, if self.card_hover { 0.30 } else { 0.18 });
+        ctx.fill_circle(l.play.center(), CARD_BTN_SIZE / 2.0, btn_bg);
+        ctx.text(
+            if running { GLYPH_PAUSE } else { GLYPH_PLAY },
+            l.play,
+            TextStyle::icon(11.0, theme::TEXT),
+        );
+
+        let radius = l.bar.h / 2.0;
+        ctx.fill_rect(l.bar, radius, Color::rgba(1.0, 1.0, 1.0, 0.18));
+        let frac = (1.0 - rem.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            let fill_w = (l.bar.w * frac).min(l.bar.w);
+            ctx.fill_rect(Rect::new(l.bar.x, l.bar.y, fill_w, l.bar.h), radius.min(fill_w * 0.5), theme::TEXT);
+        }
+        ctx.pop_clip();
+    }
+
+    fn on_card_mouse(&mut self, ev: Mouse, area: Rect) -> Option<bool> {
+        let play = card_layout(area).play;
+        match ev {
+            Mouse::Move(p) => {
+                let over = play.contains(p);
+                let changed = over != self.card_hover;
+                self.card_hover = over;
+                if over || changed {
+                    Some(changed)
+                } else {
+                    None
+                }
+            }
+            Mouse::Leave => self.card_hover.then(|| {
+                self.card_hover = false;
+                true
+            }),
+            Mouse::Down(p) | Mouse::DoubleClick(p) if play.contains(p) => {
+                self.on_click(Btn::Primary);
+                Some(true)
+            }
+            _ => None,
         }
     }
 }

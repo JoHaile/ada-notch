@@ -70,9 +70,42 @@ impl TextField {
         self.text.char_indices().nth(chars).map_or(self.text.len(), |(b, _)| b)
     }
 
-    /// Inserts a typed character; control characters are ignored.
+    /// Inserts a typed character, or handles Ctrl+C / Ctrl+V; other control
+    /// characters are ignored.
     pub fn insert(&mut self, ch: char) -> bool {
-        if !self.active || ch.is_control() || self.text.chars().count() >= MAX_CHARS {
+        if !self.active {
+            return false;
+        }
+        if ch == '\u{3}' {
+            if !self.text.is_empty() {
+                crate::clipboard::set_text(&self.text);
+            }
+            return false;
+        }
+        if ch == '\u{16}' {
+            let remaining = MAX_CHARS.saturating_sub(self.text.chars().count());
+            if remaining == 0 {
+                return false;
+            }
+            let Some(raw) = crate::clipboard::get_text() else {
+                return false;
+            };
+            let first_line = raw.split(['\r', '\n']).next().unwrap_or("");
+            let paste: String = first_line
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(remaining)
+                .collect();
+            if paste.is_empty() {
+                return false;
+            }
+            let at = self.byte_at(self.caret);
+            self.text.insert_str(at, &paste);
+            self.caret += paste.chars().count();
+            self.caret_on = true;
+            return true;
+        }
+        if ch.is_control() || self.text.chars().count() >= MAX_CHARS {
             return false;
         }
         let at = self.byte_at(self.caret);

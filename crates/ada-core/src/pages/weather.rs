@@ -17,8 +17,9 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const OFFLINE_AFTER: Duration = Duration::from_secs(60 * 60);
 const HOURLY_COUNT: usize = 5;
+const CARD_ACCENT: Color = Color::rgba(0.30, 0.62, 1.0, 1.0);
 
-// Color emoji (Segoe UI Emoji); Segoe Fluent Icons has no weather set.
+// Color emoji (Segoe UI Emoji); kept for `symbol_info`.
 const GLYPH_CLEAR_DAY: &str = "\u{2600}\u{FE0F}";
 const GLYPH_CLEAR_NIGHT: &str = "\u{1F319}";
 const GLYPH_PARTLY_CLOUDY: &str = "\u{26C5}";
@@ -29,8 +30,35 @@ const GLYPH_RAIN: &str = "\u{1F327}\u{FE0F}";
 const GLYPH_SNOW: &str = "\u{2744}\u{FE0F}";
 const GLYPH_THUNDERSTORM: &str = "\u{26C8}\u{FE0F}";
 
-fn symbol_info(code: &str) -> (&'static str, &'static str) {
-    let (base, is_night) = if let Some(b) = code.strip_suffix("_night") {
+// 3D Fluent Emoji weather icons (96x96 PNGs).
+const IMG_CLOUD: &[u8] = include_bytes!("../../assets/weather/cloud_96.png");
+const IMG_CLOUD_LIGHTNING_RAIN: &[u8] = include_bytes!("../../assets/weather/cloud_with_lightning_and_rain_96.png");
+const IMG_CLOUD_RAIN: &[u8] = include_bytes!("../../assets/weather/cloud_with_rain_96.png");
+const IMG_CLOUD_SNOW: &[u8] = include_bytes!("../../assets/weather/cloud_with_snow_96.png");
+const IMG_CRESCENT_MOON: &[u8] = include_bytes!("../../assets/weather/crescent_moon_96.png");
+const IMG_FOG: &[u8] = include_bytes!("../../assets/weather/fog_96.png");
+const IMG_SNOWFLAKE: &[u8] = include_bytes!("../../assets/weather/snowflake_96.png");
+const IMG_SUN: &[u8] = include_bytes!("../../assets/weather/sun_96.png");
+const IMG_SUN_BEHIND_CLOUD: &[u8] = include_bytes!("../../assets/weather/sun_behind_cloud_96.png");
+const IMG_SUN_BEHIND_RAIN_CLOUD: &[u8] = include_bytes!("../../assets/weather/sun_behind_rain_cloud_96.png");
+const IMG_SUN_BEHIND_SMALL_CLOUD: &[u8] = include_bytes!("../../assets/weather/sun_behind_small_cloud_96.png");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeatherIcon {
+    ClearDay,
+    ClearNight,
+    PartlyCloudy,
+    Cloudy,
+    Fog,
+    Drizzle,
+    Rain,
+    Snow,
+    Thunderstorm,
+    Unknown,
+}
+
+fn parse_symbol(code: &str) -> (&str, bool) {
+    if let Some(b) = code.strip_suffix("_night") {
         (b, true)
     } else if let Some(b) = code.strip_suffix("_day") {
         (b, false)
@@ -38,31 +66,84 @@ fn symbol_info(code: &str) -> (&'static str, &'static str) {
         (b, true)
     } else {
         (code, false)
-    };
-
-    if base.starts_with("clearsky") {
-        (if is_night { GLYPH_CLEAR_NIGHT } else { GLYPH_CLEAR_DAY }, "Clear")
-    } else if base.starts_with("fair") {
-        (if is_night { GLYPH_CLEAR_NIGHT } else { GLYPH_CLEAR_DAY }, "Fair")
-    } else if base.starts_with("partlycloudy") {
-        (if is_night { GLYPH_CLEAR_NIGHT } else { GLYPH_PARTLY_CLOUDY }, "Partly cloudy")
-    } else if base.starts_with("cloudy") {
-        (GLYPH_CLOUDY, "Cloudy")
-    } else if base.starts_with("fog") {
-        (GLYPH_FOG, "Fog")
-    } else if base.contains("thunder") {
-        (GLYPH_THUNDERSTORM, "Thunderstorm")
-    } else if base.contains("drizzle") {
-        (GLYPH_DRIZZLE, "Drizzle")
-    } else if base.contains("snow") {
-        (GLYPH_SNOW, "Snow")
-    } else if base.contains("sleet") {
-        (GLYPH_SNOW, "Sleet")
-    } else if base.contains("rain") {
-        (GLYPH_RAIN, "Rain")
-    } else {
-        (GLYPH_CLOUDY, "")
     }
+}
+
+fn classify_symbol(code: &str) -> (WeatherIcon, &'static str) {
+    let (base, is_night) = parse_symbol(code);
+    if base.starts_with("clearsky") {
+        (if is_night { WeatherIcon::ClearNight } else { WeatherIcon::ClearDay }, "Clear")
+    } else if base.starts_with("fair") {
+        (if is_night { WeatherIcon::ClearNight } else { WeatherIcon::ClearDay }, "Fair")
+    } else if base.starts_with("partlycloudy") {
+        (if is_night { WeatherIcon::ClearNight } else { WeatherIcon::PartlyCloudy }, "Partly cloudy")
+    } else if base.starts_with("cloudy") {
+        (WeatherIcon::Cloudy, "Cloudy")
+    } else if base.starts_with("fog") {
+        (WeatherIcon::Fog, "Fog")
+    } else if base.contains("thunder") {
+        (WeatherIcon::Thunderstorm, "Thunderstorm")
+    } else if base.contains("drizzle") {
+        (WeatherIcon::Drizzle, "Drizzle")
+    } else if base.contains("snow") {
+        (WeatherIcon::Snow, "Snow")
+    } else if base.contains("sleet") {
+        (WeatherIcon::Snow, "Sleet")
+    } else if base.contains("rain") {
+        (WeatherIcon::Rain, "Rain")
+    } else {
+        (WeatherIcon::Unknown, "")
+    }
+}
+
+fn symbol_info(code: &str) -> (&'static str, &'static str) {
+    let (icon, label) = classify_symbol(code);
+    let glyph = match icon {
+        WeatherIcon::ClearDay => GLYPH_CLEAR_DAY,
+        WeatherIcon::ClearNight => GLYPH_CLEAR_NIGHT,
+        WeatherIcon::PartlyCloudy => GLYPH_PARTLY_CLOUDY,
+        WeatherIcon::Cloudy | WeatherIcon::Unknown => GLYPH_CLOUDY,
+        WeatherIcon::Fog => GLYPH_FOG,
+        WeatherIcon::Drizzle => GLYPH_DRIZZLE,
+        WeatherIcon::Rain => GLYPH_RAIN,
+        WeatherIcon::Snow => GLYPH_SNOW,
+        WeatherIcon::Thunderstorm => GLYPH_THUNDERSTORM,
+    };
+    (glyph, label)
+}
+
+fn weather_icon_bytes(code: &str) -> &'static [u8] {
+    let (base, is_night) = parse_symbol(code);
+    match classify_symbol(code).0 {
+        WeatherIcon::ClearDay => {
+            if base.starts_with("fair") { IMG_SUN_BEHIND_SMALL_CLOUD } else { IMG_SUN }
+        }
+        WeatherIcon::ClearNight => IMG_CRESCENT_MOON,
+        WeatherIcon::PartlyCloudy => IMG_SUN_BEHIND_CLOUD,
+        WeatherIcon::Cloudy | WeatherIcon::Unknown => IMG_CLOUD,
+        WeatherIcon::Fog => IMG_FOG,
+        WeatherIcon::Drizzle | WeatherIcon::Rain => {
+            if !is_night && base.contains("showers") {
+                IMG_SUN_BEHIND_RAIN_CLOUD
+            } else {
+                IMG_CLOUD_RAIN
+            }
+        }
+        WeatherIcon::Snow => {
+            if base.contains("heavysnow") { IMG_SNOWFLAKE } else { IMG_CLOUD_SNOW }
+        }
+        WeatherIcon::Thunderstorm => IMG_CLOUD_LIGHTNING_RAIN,
+    }
+}
+
+/// Draws the 3D Fluent Emoji weather icon for `code`, centered in `r`, at `size` DIP.
+fn draw_weather_icon(ctx: &mut DrawCtx, r: Rect, code: &str, size: f32) {
+    if size <= 0.0 {
+        return;
+    }
+    let c = r.center();
+    let square = Rect::new(c.x - size * 0.5, c.y - size * 0.5, size, size);
+    ctx.image(weather_icon_bytes(code), square, 1.0);
 }
 
 struct Location {
@@ -177,11 +258,7 @@ enum SummaryAnim {
 }
 
 fn summary_anim(code: &str) -> SummaryAnim {
-    let base = code
-        .strip_suffix("_night")
-        .or_else(|| code.strip_suffix("_day"))
-        .or_else(|| code.strip_suffix("_polartwilight"))
-        .unwrap_or(code);
+    let (base, _) = parse_symbol(code);
     if base.contains("thunder") || base.contains("storm") {
         SummaryAnim::Thunderstorm
     } else if base.contains("snow") || base.contains("sleet") {
@@ -194,15 +271,7 @@ fn summary_anim(code: &str) -> SummaryAnim {
 }
 
 fn symbol_tint(code: &str) -> Color {
-    let (base, is_night) = if let Some(b) = code.strip_suffix("_night") {
-        (b, true)
-    } else if let Some(b) = code.strip_suffix("_day") {
-        (b, false)
-    } else if let Some(b) = code.strip_suffix("_polartwilight") {
-        (b, true)
-    } else {
-        (code, false)
-    };
+    let (base, is_night) = parse_symbol(code);
 
     if base.starts_with("clearsky") || base.starts_with("fair") {
         if is_night { rgb(0x26346E) } else { rgb(0xC8742A) }
@@ -403,13 +472,13 @@ impl Page for WeatherPage {
         let (left, rest) = body.split_left(162.0);
         let (_, card) = rest.split_left(8.0);
 
-        let (glyph, label) = symbol_info(&weather.symbol);
-        ctx.text(glyph, Rect::new(left.x, left.y + 2.0, 34.0, 42.0 * scale), TextStyle::emoji(28.0 * scale));
+        let (_, label) = symbol_info(&weather.symbol);
+        draw_weather_icon(ctx, Rect::new(left.x, left.y + 2.0, 42.0, 42.0 * scale), &weather.symbol, 38.0 * scale);
 
         let temp_str = format!("{}°", round_deg(weather.temp));
         ctx.text(
             &temp_str,
-            Rect::new(left.x + 38.0, left.y + 1.0, (left.w - 38.0).max(0.0), 42.0 * scale),
+            Rect::new(left.x + 46.0, left.y + 1.0, (left.w - 46.0).max(0.0), 42.0 * scale),
             TextStyle::new(28.0 * scale, Weight::Bold, theme::TEXT),
         );
 
@@ -468,11 +537,11 @@ impl Page for WeatherPage {
                     Rect::new(x, inner.y, col_w, 20.0 * scale),
                     TextStyle::new(11.0 * scale, Weight::Medium, theme::TEXT_DIM).align(Align::Center),
                 );
-                let (h_glyph, _) = symbol_info(&entry.symbol);
-                ctx.text(
-                    h_glyph,
+                draw_weather_icon(
+                    ctx,
                     Rect::new(x, inner.center().y - 14.0 * scale, col_w, 28.0 * scale),
-                    TextStyle::emoji(15.0 * scale),
+                    &entry.symbol,
+                    20.0 * scale,
                 );
                 let h_temp = format!("{}°", round_deg(entry.temp));
                 ctx.text(
@@ -519,12 +588,12 @@ impl Page for WeatherPage {
         let anim = summary_anim(&weather.symbol);
         draw_summary_anim(ctx, band, anim, self.epoch.elapsed().as_secs_f32());
 
-        let (glyph, label) = symbol_info(&weather.symbol);
-        ctx.text(glyph, Rect::new(band.x + 8.0, band.y, 20.0, band.h), TextStyle::emoji(14.0));
+        let (_, label) = symbol_info(&weather.symbol);
+        draw_weather_icon(ctx, Rect::new(band.x + 8.0, band.y, 22.0, band.h), &weather.symbol, 20.0);
 
         let temp_str = format!("{}°", round_deg(weather.temp));
         let temp_style = TextStyle::new(13.0, Weight::Bold, theme::TEXT);
-        let temp_x = band.x + 30.0;
+        let temp_x = band.x + 34.0;
         let max_temp_w = (band.right() - temp_x - 6.0).max(0.0);
         let temp_w = (ctx.measure_text(&temp_str, &temp_style) + 2.0).max(24.0).min(max_temp_w);
         ctx.text(&temp_str, Rect::new(temp_x, band.y, temp_w, band.h), temp_style);
@@ -557,6 +626,82 @@ impl Page for WeatherPage {
                 ctx.text(&a.text, Rect::new(band.x + 32.0, y, band.w - 40.0, 20.0), style);
             }
         }
+    }
+
+    fn card_accent(&self) -> Option<Color> {
+        Some(self.tint().unwrap_or(CARD_ACCENT))
+    }
+
+    fn draw_card(&mut self, ctx: &mut DrawCtx, area: Rect) {
+        ctx.push_clip(area);
+        let (header, rest) = area.split_top(18.0);
+        let title_style = TextStyle::new(12.5, Weight::Bold, theme::TEXT);
+
+        match &self.state {
+            State::Ready(weather) => {
+                if weather.city.is_empty() {
+                    ctx.text("Weather", header, title_style);
+                } else {
+                    let title_w = (ctx.measure_text("Weather", &title_style) + 2.0).min(header.w);
+                    ctx.text("Weather", Rect::new(header.x, header.y, title_w, header.h), title_style);
+                    let city_x = header.x + title_w + 6.0;
+                    let city_w = (header.right() - city_x).max(0.0);
+                    if city_w > 0.0 {
+                        ctx.text(
+                            &weather.city,
+                            Rect::new(city_x, header.y, city_w, header.h),
+                            TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM).align(Align::Right),
+                        );
+                    }
+                }
+
+                let (_, label) = symbol_info(&weather.symbol);
+                let mid_y = area.y + 22.0;
+                let mid_h = 34.0;
+                draw_weather_icon(ctx, Rect::new(area.x, mid_y, 34.0, mid_h), &weather.symbol, 30.0);
+                let temp_str = format!("{}°", round_deg(weather.temp));
+                ctx.text(
+                    &temp_str,
+                    Rect::new(area.x + 38.0, mid_y, (area.w - 38.0).max(0.0), mid_h),
+                    TextStyle::new(22.0, Weight::Bold, theme::TEXT),
+                );
+
+                let hl = format!("H {}° L {}°", round_deg(weather.high), round_deg(weather.low));
+                let bottom_style = TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM);
+                let bottom_line = if !label.is_empty() {
+                    let full = format!("{label} · {hl}");
+                    if ctx.measure_text(&full, &bottom_style) <= area.w {
+                        full
+                    } else {
+                        hl
+                    }
+                } else {
+                    hl
+                };
+                ctx.text(
+                    &bottom_line,
+                    Rect::new(area.x, area.bottom() - 15.0, area.w, 15.0),
+                    bottom_style,
+                );
+            }
+            State::Locating => {
+                ctx.text("Weather", header, title_style);
+                ctx.text(
+                    "Loading…",
+                    rest,
+                    TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM).align(Align::Center),
+                );
+            }
+            State::Failed => {
+                ctx.text("Weather", header, title_style);
+                ctx.text(
+                    "Weather unavailable",
+                    rest,
+                    TextStyle::new(11.0, Weight::Medium, theme::TEXT_DIM).align(Align::Center),
+                );
+            }
+        }
+        ctx.pop_clip();
     }
 }
 
@@ -987,6 +1132,41 @@ mod tests {
         assert_eq!(symbol_info("fair_day"), (GLYPH_CLEAR_DAY, "Fair"));
         assert_eq!(symbol_info("partlycloudy_day"), (GLYPH_PARTLY_CLOUDY, "Partly cloudy"));
         assert_eq!(symbol_info("rain"), (GLYPH_RAIN, "Rain"));
+
+        assert_eq!(classify_symbol("clearsky_day").0, WeatherIcon::ClearDay);
+        assert_eq!(classify_symbol("fair_day").0, WeatherIcon::ClearDay);
+        assert_eq!(classify_symbol("clearsky_night").0, WeatherIcon::ClearNight);
+        assert_eq!(classify_symbol("partlycloudy_night").0, WeatherIcon::ClearNight);
+        assert_eq!(classify_symbol("partlycloudy_day").0, WeatherIcon::PartlyCloudy);
+        assert_eq!(classify_symbol("cloudy").0, WeatherIcon::Cloudy);
+        assert_eq!(classify_symbol("lightdrizzle").0, WeatherIcon::Drizzle);
+        assert_eq!(classify_symbol("rain").0, WeatherIcon::Rain);
+        assert_eq!(classify_symbol("heavyrainandthunder").0, WeatherIcon::Thunderstorm);
+        assert_eq!(classify_symbol("snow_night").0, WeatherIcon::Snow);
+        assert_eq!(classify_symbol("sleet").0, WeatherIcon::Snow);
+        assert_eq!(classify_symbol("fog").0, WeatherIcon::Fog);
+        assert_eq!(classify_symbol("mystery").0, WeatherIcon::Unknown);
+    }
+
+    #[test]
+    fn weather_icon_image_mapping() {
+        assert!(weather_icon_bytes("clearsky_day") == IMG_SUN);
+        assert!(weather_icon_bytes("fair_day") == IMG_SUN_BEHIND_SMALL_CLOUD);
+        assert!(weather_icon_bytes("clearsky_night") == IMG_CRESCENT_MOON);
+        assert!(weather_icon_bytes("fair_night") == IMG_CRESCENT_MOON);
+        assert!(weather_icon_bytes("partlycloudy_night") == IMG_CRESCENT_MOON);
+        assert!(weather_icon_bytes("partlycloudy_day") == IMG_SUN_BEHIND_CLOUD);
+        assert!(weather_icon_bytes("cloudy") == IMG_CLOUD);
+        assert!(weather_icon_bytes("fog") == IMG_FOG);
+        assert!(weather_icon_bytes("rain") == IMG_CLOUD_RAIN);
+        assert!(weather_icon_bytes("lightdrizzle") == IMG_CLOUD_RAIN);
+        assert!(weather_icon_bytes("rainshowers_night") == IMG_CLOUD_RAIN);
+        assert!(weather_icon_bytes("rainshowers_day") == IMG_SUN_BEHIND_RAIN_CLOUD);
+        assert!(weather_icon_bytes("heavyrainandthunder") == IMG_CLOUD_LIGHTNING_RAIN);
+        assert!(weather_icon_bytes("snow_night") == IMG_CLOUD_SNOW);
+        assert!(weather_icon_bytes("sleet") == IMG_CLOUD_SNOW);
+        assert!(weather_icon_bytes("heavysnow") == IMG_SNOWFLAKE);
+        assert!(weather_icon_bytes("mystery") == IMG_CLOUD);
     }
 
     #[test]

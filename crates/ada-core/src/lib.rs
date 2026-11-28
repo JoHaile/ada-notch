@@ -5,6 +5,7 @@
 //! The window and shell (notch, taskbar, ...) live in the application.
 
 pub mod anim;
+pub mod clipboard;
 pub mod gfx;
 pub mod http;
 pub mod pages;

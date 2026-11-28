@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod desktop_clock;
 mod droptarget;
 mod mascot;
 mod notch_theme;
