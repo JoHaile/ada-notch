@@ -103,6 +103,15 @@ Native Rust · ~700 KB · 0 FPS when idle</p>
 
 Every page can be turned on or off individually in **Settings**; disabled pages never start in the background.
 
+- **Overview:** Colorful cards side by side for Media, System, Calendar, Claude usage, Football, Weather, Focus timer, Todo, and Reminders. Choose up to four cards and reorder them with the pencil button; Media and Focus cards include play/pause controls.
+- **Background styles:** Choose Solid, Translucent, or Glass on first launch; change it later with the Overview palette button, in Settings, or from the tray menu.
+- **Reminders:** Create reminders with natural language in English or Turkish, such as `in 10m`, `tomorrow 9:00`, `daily`, `10dk`, or `her gün`.
+- **Clipboard history:** Browse the last 30 copied texts and click one to copy it again; password manager content is never recorded.
+- **Game downloads:** Track Steam downloads and updates, including progress, speed, and time left.
+- **Camera & mic:** See which apps are using your camera or microphone.
+- **Weather:** 3D icons, severe weather alerts, condition-tinted colors, and animated summaries for rain, snow, and thunder.
+- **More controls:** Hide the notch from screen sharing by default, choose its monitor, show an optional desktop clock, switch pages with Ctrl+Tab, use Ctrl+V/Ctrl+C in text fields, and receive update notifications.
+
 ### Screenshots
 
 <p align="center"><img src="docs/screenshot.png" width="860" alt="Ada panels: Focus, System, Claude, and Settings"></p>
@@ -127,9 +136,10 @@ Download `Ada-Setup-x.y.z.exe` from the [Releases](https://github.com/Yemresalca
 
 ## Usage
 
-- **Expand / collapse:** Hover your cursor over the notch at the top-center of the screen to open the panel; move away to collapse it.
-- **Switch pages:** Click the left/right arrows or the page dots along the bottom of the panel.
-- **Tray menu:** Right-click the Ada icon in the system tray to toggle *Start with Windows*, the idle mascot, minimal mode, or to exit.
+- **Expand / collapse:** Hover your cursor over the notch at the top-center of the screen to open the Overview; move away to collapse it.
+- **Overview cards:** Click the pencil button to edit cards and the palette button to change the background.
+- **Switch pages:** Use the mouse wheel, click the left/right arrows or page dots, or press Ctrl+Tab / Ctrl+Shift+Tab while hovering over the notch.
+- **Tray menu:** Right-click the Ada icon in the system tray to toggle *Start with Windows*, choose *Notch monitor* and *Background*, access other options, or exit. When an update is available, the menu includes *Download Ada x.y.z*.
 - **Toggle features:** Open the **Settings** page (always the last page) to turn individual pages on or off. Disabled pages are not started in the background.
 - **Data location:** Settings, todos, and calendar entries are stored as plain text in `%APPDATA%\Ada` (caches and shelf files live in `%LOCALAPPDATA%\Ada`).
 
@@ -139,9 +149,15 @@ Settings live in `%APPDATA%\Ada\settings.txt` (plain text, one `key=value` per l
 
 | Key | Description |
 | --- | --- |
-| `disabled` | Comma-separated page IDs to turn off: `media`, `shelf`, `todo`, `calendar`, `focus`, `weather`, `football`, `system`, `claude`, `notifications` |
+| `disabled` | Comma-separated page IDs to turn off: `media`, `shelf`, `todo`, `clipboard`, `calendar`, `focus`, `reminders`, `weather`, `football`, `system`, `claude`, `notifications`, `privacy`, `games` |
 | `mascot` | `0` turns the idle mascot off |
 | `minimal` | `1` enables minimal-notch mode |
+| `overview_cards` | Comma-separated page IDs shown on the Overview, in order (max 4; default `media,system,calendar,claude`) |
+| `background` | `solid`, `translucent`, or `glass` (expanded notch background) |
+| `nocapture` | `0` shows the notch in screen shares/recordings (default hidden) |
+| `desktopclock` | `1` shows the desktop clock |
+| `monitor` | Device name of the monitor that shows the notch (e.g. `\\.\DISPLAY2`; set from the tray menu) |
+| `updates` | `0` turns off update checks |
 | `football_team` | ESPN team ID (default `1895` = Beşiktaş) |
 | `football_keep_open` | `0` = don't keep the notch open during a live match |
 | `claude_usage_file` | Path to the Claude usage JSON file |
@@ -171,6 +187,8 @@ Everything stays local in `%APPDATA%\Ada` (and `%LOCALAPPDATA%\Ada` for caches a
 - **Weather** — MET Norway forecast data, location by IP
 - **Media & lyrics** — Synced lyrics from [LRCLIB](https://lrclib.net)
 - **Football** — Match schedules, live scores, and crests from ESPN
+- **Update check** — Queries the GitHub API for the latest release at startup and every 6 hours; turn it off in Settings > Check for updates.
+- **Clipboard history** — Stored only locally in `%APPDATA%\Ada\clipboard.txt`; content marked private by password managers is never recorded.
 
 ## Build from source
 
@@ -196,14 +214,19 @@ Everything stays local in `%APPDATA%\Ada` (and `%LOCALAPPDATA%\Ada` for caches a
 
 | Path | Description |
 | --- | --- |
-| `src/shell.rs` | Window management, spring animations, hit-testing, and tray menu |
-| `src/gfx.rs` | Direct3D 11 / Direct2D / DirectComposition renderer and `DrawCtx` drawing API |
-| `src/pages/*` | Individual feature pages (one file per page) |
+| `src/shell.rs` | Window, spring animations, Overview layout and card editor, background styles, input, and tray menu |
+| `src/update.rs` | Update check against GitHub releases |
+| `src/desktop_clock.rs` | Optional desktop clock window |
 | `src/mascot.rs` | Idle *"Merhaba"* handwriting animation, eyes, and 3D waving hand |
-| `src/worker.rs` | Background worker threads, UI thread `Waker`, and peek queue |
-| `src/http.rs` | Blocking HTTP GET over WinRT HttpClient (strings and bytes) |
-| `src/store.rs` | Plain-text settings and data persistence |
-| `src/theme.rs` | Layout geometry, spring constants, and color palette |
+| `src/notch_theme.rs` | Notch geometry and sizes |
+| `crates/ada-core/src/gfx.rs` | Direct3D 11 / Direct2D / DirectComposition renderer and `DrawCtx` drawing API |
+| `crates/ada-core/src/pages/*` | Feature pages, one file each (including Overview cards via `card_accent` / `draw_card`) |
+| `crates/ada-core/src/worker.rs` | Background worker threads, UI thread `Waker`, and peek queue |
+| `crates/ada-core/src/http.rs` | Blocking HTTP GET over WinRT HttpClient (strings and bytes) |
+| `crates/ada-core/src/store.rs` | Plain-text settings and data persistence; settings are never overwritten after a failed read |
+| `crates/ada-core/src/clipboard.rs` | Clipboard helpers |
+| `crates/ada-core/src/theme.rs` | Shared colors |
+| `crates/ada-core/assets/weather/` | 3D weather icons (Microsoft Fluent Emoji, MIT) |
 | `assets/` | Application icons and mascot artwork |
 | `tools/` | Release packaging (`build-release.ps1`) and icon embedding (`set_icon.py`) |
 | `installer/` | Inno Setup 6+ installer script (`ada.iss`) |
@@ -216,6 +239,7 @@ Contributions, bug reports, and ideas are welcome! Please read [CONTRIBUTING.md]
 
 - **License:** Apache-2.0 — see [LICENSE](LICENSE).
 - **Credits & third-party notices:** see [NOTICE](NOTICE).
+- Some features were inspired by the Apache-2.0 community forks [Hilquiades/ada-notch](https://github.com/Hilquiades/ada-notch) and [antoniopotenza19/NotchLite](https://github.com/antoniopotenza19/NotchLite); thanks to their authors. See [NOTICE](NOTICE).
 
 If Ada is useful to you, a ⭐ on GitHub helps others find it.
 
@@ -249,6 +273,15 @@ Ek olarak:
 - **Minimal çentik modu** — Boştayken çentiği daha küçük ve sade bir kapsüle dönüştürür.
 - **Sistem tepsisi menüsü** — *Windows ile başlat (Start with Windows)*, maskot, minimal mod ve *Çıkış (Exit)* seçeneklerine hızlı erişim sağlar.
 
+- **Overview:** Media, System, Calendar, Claude usage, Football, Weather, Focus timer, Todo ve Reminders kartlarını yan yana gösterir. Kalem düğmesiyle en fazla dört kart seçip sıralayabilirsin; Media ve Focus kartlarında oynat/duraklat kontrolleri bulunur.
+- **Arka plan stilleri:** İlk açılışta Solid, Translucent veya Glass seç; daha sonra Overview palet düğmesinden, Settings'ten ya da tepsi menüsünden değiştir.
+- **Hatırlatıcılar:** `in 10m`, `tomorrow 9:00`, `daily`, `10dk`, `yarın 9:00` veya `her gün` gibi doğal ifadelerle hatırlatıcı oluştur.
+- **Pano geçmişi:** Kopyalanan son 30 metni görüntüle ve yeniden kopyalamak için tıkla; parola yöneticilerinin içeriği kaydedilmez.
+- **Oyun indirmeleri:** Steam indirme ve güncellemelerinin ilerlemesini, hızını ve kalan süresini takip et.
+- **Kamera ve mikrofon:** Kamera veya mikrofonunu hangi uygulamaların kullandığını gör.
+- **Hava durumu:** 3D simgeler, ciddi hava uyarıları, koşula göre renklendirme ve yağmur, kar ile gök gürültüsü için animasyonlu özet.
+- **Ek kontroller:** Ekran paylaşımında gizleme varsayılan olarak açıktır; monitör seçimi, isteğe bağlı masaüstü saati, Ctrl+Tab ile sayfa geçişi, metin alanlarında Ctrl+V/Ctrl+C ve güncelleme bildirimleri.
+
 ### İndirme ve Kurulum
 
 [Releases](https://github.com/Yemresalcan/ada-notch/releases) sayfasından `Ada-Setup-x.y.z.exe` dosyasını indirip çalıştırın (yönetici izni gerekmez; `%LOCALAPPDATA%\Programs\Ada` dizinine kurulur). Kurulumsuz kullanmak isteyenler için taşınabilir `ada.exe` dosyası da sürümlere eklenmiştir.
@@ -268,9 +301,10 @@ Ek olarak:
 
 ### Kullanım
 
-- **Açma / kapatma:** Paneli genişletmek için fareyi ekranın üst-ortasındaki çentiğin üzerine getirin; uzaklaştırdığınızda kapanır.
-- **Sayfa değiştirme:** Paneldeki sol/sağ oklara veya alt kısımdaki sayfa noktalarına tıklayın.
-- **Tepsi menüsü:** Sistem tepsisindeki Ada simgesine sağ tıklayarak başlangıçta çalıştırma, maskot ve minimal mod ayarlarını değiştirin veya uygulamadan çıkın.
+- **Açma / kapatma:** Overview sayfasını açmak için fareyi ekranın üst-ortasındaki çentiğin üzerine getirin; uzaklaştırdığınızda kapanır.
+- **Overview kartları:** Kartları düzenlemek için kalem, arka planı değiştirmek için palet düğmesine tıklayın.
+- **Sayfa değiştirme:** Fare tekerleğini kullanın, sol/sağ oklara veya sayfa noktalarına tıklayın ya da çentiğin üzerindeyken Ctrl+Tab / Ctrl+Shift+Tab tuşlarına basın.
+- **Tepsi menüsü:** Sistem tepsisindeki Ada simgesine sağ tıklayarak *Notch monitor* ve *Background* seçeneklerini, diğer ayarları veya çıkışı açın. Güncelleme varsa menüde *Download Ada x.y.z* görünür.
 - **Özellikleri açıp kapatma:** Her zaman en sonda yer alan **Settings** sayfasından istediğiniz sayfayı etkinleştirin veya devre dışı bırakın.
 - **Veri dizini:** Ayarlar ve kullanıcı verileri `%APPDATA%\Ada` altında (önbellek ve dosya rafı öğeleri `%LOCALAPPDATA%\Ada` altında) saklanır.
 
@@ -280,9 +314,15 @@ Ayarlar `%APPDATA%\Ada\settings.txt` dosyasında düz metin olarak saklanır (he
 
 | Anahtar | Açıklama |
 | --- | --- |
-| `disabled` | Kapatılacak sayfa kimlikleri (virgülle ayrılmış): `media`, `shelf`, `todo`, `calendar`, `focus`, `weather`, `football`, `system`, `claude`, `notifications` |
+| `disabled` | Kapatılacak sayfa kimlikleri (virgülle ayrılmış): `media`, `shelf`, `todo`, `clipboard`, `calendar`, `focus`, `reminders`, `weather`, `football`, `system`, `claude`, `notifications`, `privacy`, `games` |
 | `mascot` | `0` boşta maskotunu kapatır |
 | `minimal` | `1` minimal çentik modunu açar |
+| `overview_cards` | Overview'de gösterilen sayfa kimlikleri, virgülle ayrılmış ve sıralı (en fazla 4; varsayılan `media,system,calendar,claude`) |
+| `background` | `solid`, `translucent` veya `glass` (genişletilmiş çentik arka planı) |
+| `nocapture` | `0` çentiği ekran paylaşımı/kayıtlarında gösterir (varsayılan gizli) |
+| `desktopclock` | `1` masaüstü saatini gösterir |
+| `monitor` | Çentiğin gösterileceği monitörün cihaz adı (örn. `\\.\DISPLAY2`; tepsi menüsünden ayarlanır) |
+| `updates` | `0` güncelleme denetimlerini kapatır |
 | `football_team` | ESPN takım kimliği (varsayılan `1895` = Beşiktaş) |
 | `football_keep_open` | `0` = canlı maç sırasında çentiği açık tutma |
 | `claude_usage_file` | Claude kullanım JSON dosyasının yolu |
@@ -307,7 +347,10 @@ Beklenen JSON biçimi:
 
 ### Gizlilik
 
-Tüm veriler yerel olarak `%APPDATA%\Ada` (önbellek ve dosya rafı öğeleri `%LOCALAPPDATA%\Ada`) altında tutulur; telemetri toplanmaz. Ağ istekleri yalnızca etkinleştirilmiş özellikler için yapılır: hava durumu (MET Norway, IP ile konum), şarkı sözleri ([LRCLIB](https://lrclib.net)) ve futbol (ESPN).
+Tüm veriler yerel olarak `%APPDATA%\Ada` (önbellek ve dosya rafı öğeleri `%LOCALAPPDATA%\Ada`) altında tutulur; telemetri toplanmaz. Ağ istekleri yalnızca etkinleştirilmiş özellikler için yapılır: hava durumu (MET Norway, IP ile konum), şarkı sözleri ([LRCLIB](https://lrclib.net)), futbol (ESPN) ve güncelleme denetimi.
+
+- **Güncelleme denetimi** — Başlangıçta ve her 6 saatte bir en son sürüm için GitHub API'sine sorgu gönderir; Settings > Check for updates bölümünden kapatabilirsin.
+- **Pano geçmişi** — Yalnızca `%APPDATA%\Ada\clipboard.txt` dosyasında yerel olarak saklanır; parola yöneticileri tarafından özel olarak işaretlenen içerik kaydedilmez.
 
 ### Kaynaktan Derleme
 
@@ -333,14 +376,19 @@ Tüm veriler yerel olarak `%APPDATA%\Ada` (önbellek ve dosya rafı öğeleri `%
 
 | Yol | Açıklama |
 | --- | --- |
-| `src/shell.rs` | Pencere yönetimi, yay animasyonları, fare etkileşimi ve sistem tepsisi menüsü |
-| `src/gfx.rs` | Direct3D 11 / Direct2D / DirectComposition çizim motoru ve `DrawCtx` API'si |
-| `src/pages/*` | Özellik sayfaları (her sayfa için ayrı dosya) |
+| `src/shell.rs` | Pencere, yay animasyonları, Overview düzeni ve kart düzenleyici, arka plan stilleri, girdi ve tepsi menüsü |
+| `src/update.rs` | GitHub sürümlerine karşı güncelleme denetimi |
+| `src/desktop_clock.rs` | İsteğe bağlı masaüstü saat penceresi |
 | `src/mascot.rs` | Boşta *"Merhaba"* el yazısı animasyonu, gözler ve 3B el sallama |
-| `src/worker.rs` | Arka plan iş parçacıkları, arayüz `Waker` köprüsü ve "peek" kuyruğu |
-| `src/http.rs` | WinRT HttpClient üzerinden bloklayan HTTP GET istemcisi (metin ve bayt) |
-| `src/store.rs` | Düz metin tabanlı ayar ve veri kalıcılığı |
-| `src/theme.rs` | Geometri, yay sabitleri ve renk paleti |
+| `src/notch_theme.rs` | Çentik geometrisi ve boyutları |
+| `crates/ada-core/src/gfx.rs` | Direct3D 11 / Direct2D / DirectComposition çizim motoru ve `DrawCtx` API'si |
+| `crates/ada-core/src/pages/*` | Özellik sayfaları, her sayfa için ayrı dosya (Overview kartları için `card_accent` / `draw_card` dahil) |
+| `crates/ada-core/src/worker.rs` | Arka plan iş parçacıkları, arayüz `Waker` köprüsü ve "peek" kuyruğu |
+| `crates/ada-core/src/http.rs` | WinRT HttpClient üzerinden bloklayan HTTP GET istemcisi (metin ve bayt) |
+| `crates/ada-core/src/store.rs` | Düz metin ayar ve veri kalıcılığı; başarısız okumadan sonra ayarlar asla üzerine yazılmaz |
+| `crates/ada-core/src/clipboard.rs` | Pano yardımcıları |
+| `crates/ada-core/src/theme.rs` | Paylaşılan renkler |
+| `crates/ada-core/assets/weather/` | 3D hava durumu simgeleri (Microsoft Fluent Emoji, MIT) |
 | `assets/` | Uygulama simgeleri ve maskot görselleri |
 | `tools/` | Sürüm derleme (`build-release.ps1`) ve simge gömme (`set_icon.py`) betikleri |
 | `installer/` | Inno Setup 6+ kurulum betiği (`ada.iss`) |
@@ -353,5 +401,6 @@ Katkılarınızı, hata bildirimlerinizi ve önerilerinizi bekliyoruz! Bir pull 
 
 - **Lisans:** Apache-2.0 — ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.
 - **Üçüncü taraf bildirimleri ve veri kaynakları:** [NOTICE](NOTICE) dosyasına bakın.
+- Bazı özelliklere Apache-2.0 lisanslı topluluk çatalları [Hilquiades/ada-notch](https://github.com/Hilquiades/ada-notch) ve [antoniopotenza19/NotchLite](https://github.com/antoniopotenza19/NotchLite) ilham verdi; katkıları için teşekkürler. Ayrıntılar [NOTICE](NOTICE) dosyasında.
 
 </details>
