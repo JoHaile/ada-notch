@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ada — Dynamic Island for Windows</title>
-  <meta name="description" content="Ada is a free, open-source Dynamic Island for Windows 10 and 11: a small black notch at the top of the screen with media controls and synced lyrics, a focus timer, weather, CPU/RAM, a file shelf, todos, a calendar and notifications. Native Rust, ~700 KB, 0 FPS when idle.">
+  <meta name="description" content="Ada is a free, open-source Dynamic Island for Windows 10 and 11: a small black notch at the top of the screen with media controls and synced lyrics, a focus timer, weather, CPU/RAM, a file shelf, todos, a calendar and notifications. Native Rust, ~900 KB, 0 FPS when idle.">
   <meta name="keywords" content="Dynamic Island for Windows, Windows notch, Windows 11 Dynamic Island, Windows 10, notch app, synced lyrics, now playing, focus timer, open source, Rust">
   <meta name="author" content="Yemresalcan">
   <meta name="robots" content="index, follow, max-image-preview:large">
@@ -15,11 +15,11 @@
   <meta property="og:site_name" content="Ada">
   <meta property="og:url" content="https://yemresalcan.github.io/ada-notch/">
   <meta property="og:title" content="Ada — a Dynamic Island for Windows">
-  <meta property="og:description" content="Free, open-source notch for Windows 10 & 11: now playing with synced lyrics, focus timer, weather, CPU/RAM, file shelf and more. Native Rust, ~700 KB.">
+  <meta property="og:description" content="Free, open-source notch for Windows 10 & 11: now playing with synced lyrics, focus timer, weather, CPU/RAM, file shelf and more. Native Rust, ~900 KB.">
   <meta property="og:image" content="https://yemresalcan.github.io/ada-notch/assets/og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Ada app icon with the text: A Dynamic Island for Windows — ~700 KB, Rust, free and open source">
+  <meta property="og:image:alt" content="Ada app icon with the text: A Dynamic Island for Windows — ~900 KB, Rust, free and open source">
   <meta property="og:video" content="https://yemresalcan.github.io/ada-notch/assets/ada-promo.mp4">
   <meta property="og:video:type" content="video/mp4">
   <meta property="og:video:width" content="1920">
@@ -32,7 +32,7 @@
   <meta name="twitter:site" content="@yesdev_exe">
   <meta name="twitter:creator" content="@yesdev_exe">
   <meta name="twitter:title" content="Ada — a Dynamic Island for Windows">
-  <meta name="twitter:description" content="Free, open-source notch for Windows 10 & 11. Native Rust, ~700 KB, 0 FPS when idle.">
+  <meta name="twitter:description" content="Free, open-source notch for Windows 10 & 11. Native Rust, ~900 KB, 0 FPS when idle.">
   <meta name="twitter:image" content="https://yemresalcan.github.io/ada-notch/assets/og.png">
   <meta name="twitter:image:alt" content="Ada — a Dynamic Island for Windows">
 
@@ -168,9 +168,10 @@
       <div class="hero-beam" aria-hidden="true"></div>
       <div class="hero-spot" aria-hidden="true"></div>
       <p class="hint"><span class="hint-arrow">↑</span> <span class="hint-hover" data-i18n="hero.hint">Hover the notch above</span><span class="hint-touch" data-i18n="hero.hint_touch">Tap the notch above</span></p>
+      <a class="whatsnew reveal" href="https://github.com/Yemresalcan/ada-notch/releases/tag/v0.2.0" data-i18n-html="hero.new_html"><b>New</b> v0.2.0 — Overview cards, glass background, reminders &amp; update alerts <span aria-hidden="true">→</span></a>
       <p class="eyebrow reveal" data-i18n="hero.eyebrow">For Windows 10 &amp; 11 · Free &amp; open source</p>
       <h1 class="reveal" data-i18n-html="hero.title_html">A little <em>island</em><br>at the top of your screen.</h1>
-      <p class="lede reveal" data-i18n="hero.sub">Music and synced lyrics, a focus timer, weather, a file shelf, and notifications — all tucked into a sleek black pill at the top of your screen. Built natively in Rust as a tiny ~700 KB app that idles at 0 FPS.</p>
+      <p class="lede reveal" data-i18n="hero.sub">Music and synced lyrics, a focus timer, weather, a file shelf, and notifications — all tucked into a sleek black pill at the top of your screen. Built natively in Rust as a tiny ~900 KB app that idles at 0 FPS.</p>
       <div class="cta reveal">
         <a class="btn btn-primary" id="hero-download" data-download="setup" href="https://github.com/Yemresalcan/ada-notch/releases/latest">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5.5 10.5 4.5v7H3zM11.5 4.4 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.4z"/></svg>
@@ -182,7 +183,7 @@
           <span class="star-pill" aria-hidden="true"><span class="star-icon">★</span><b class="star-count" data-stars></b></span>
         </a>
       </div>
-      <p class="meta reveal" data-i18n="hero.meta">v0.1.1 · ~700 KB · No admin rights required</p>
+      <p class="meta reveal" data-i18n="hero.meta">v0.2.0 · ~900 KB · No admin rights required</p>
       <div class="hero-video reveal">
         <video id="promo" src="assets/ada-promo.mp4" poster="assets/ada-promo-poster.jpg"
           muted autoplay loop playsinline preload="auto" aria-label="Ada promo video"
@@ -196,10 +197,10 @@
     </section>
 
     <section class="stats" aria-label="Ada in numbers">
-      <div class="stat"><b data-i18n="stat.size.v">~700 KB</b><span data-i18n="stat.size.l">single exe, no dependencies</span></div>
+      <div class="stat"><b data-i18n="stat.size.v">~900 KB</b><span data-i18n="stat.size.l">single exe, no dependencies</span></div>
       <div class="stat"><b data-i18n="stat.cpu.v">0 FPS</b><span data-i18n="stat.cpu.l">when idle</span></div>
       <div class="stat"><b data-i18n="stat.native.v">Rust</b><span data-i18n="stat.native.l">Direct2D + DirectComposition</span></div>
-      <div class="stat"><b data-i18n="stat.pages.v">10</b><span data-i18n="stat.pages.l">pages, all optional</span></div>
+      <div class="stat"><b data-i18n="stat.pages.v">14</b><span data-i18n="stat.pages.l">pages, all optional</span></div>
     </section>
 
     <section class="features" id="features">

@@ -16,12 +16,13 @@
       "nav.faq": "SSS",
       "nav.download": "İndir",
 
+      "hero.new_html": "<b>Yeni</b> v0.2.0 — Overview kartları, cam arka plan, hatırlatıcılar ve güncelleme bildirimi <span aria-hidden=\"true\">→</span>",
       "hero.eyebrow": "Windows 10 & 11 için · Ücretsiz ve açık kaynak",
       "hero.title_html": "Ekranının tepesinde<br>küçük bir <em>ada</em>.",
       "hero.sub": "Müzik ve senkronize şarkı sözleri, odak zamanlayıcısı, hava durumu, dosya rafı ve bildirimler — hepsi ekranının tepesindeki zarif siyah kapsülde. Rust ile yazılmış minik ve yerleşik bir Windows uygulamasıdır; boştayken işlemciyi hiç yormaz.",
       "hero.cta": "Windows için indir",
       "hero.cta2": "GitHub'da yıldız ver",
-      "hero.meta": "v{version} · ~700 KB · Kurulum yönetici izni istemez",
+      "hero.meta": "v{version} · ~900 KB · Kurulum yönetici izni istemez",
       "hero.hint": "Üstteki çentiğin üzerine gel",
       "hero.hint_touch": "Üstteki çentiğe dokun",
       "hero.sound_on": "Sesi aç",
@@ -50,13 +51,13 @@
       "mascot.sub": "15 saniye hareketsiz kaldığında el yazısıyla “Merhaba” yazar, gözlerini açar, uykuya dalıp el sallar; ekran başına döndüğünde uyanır.",
       "mascot.try": "Sayfada 5 saniye hiçbir şeye dokunma",
 
-      "stat.size.v": "~700 KB",
+      "stat.size.v": "~900 KB",
       "stat.size.l": "tek exe, bağımlılık yok",
       "stat.cpu.v": "0 FPS",
       "stat.cpu.l": "boştayken",
       "stat.native.v": "Rust",
       "stat.native.l": "Direct2D + DirectComposition",
-      "stat.pages.v": "10",
+      "stat.pages.v": "14",
       "stat.pages.l": "sayfa, hepsi isteğe bağlı",
 
       "os.title": "Açık kaynak, sonuna kadar.",
@@ -97,12 +98,13 @@
       "nav.faq": "FAQ",
       "nav.download": "Download",
 
+      "hero.new_html": "<b>New</b> v0.2.0 — Overview cards, glass background, reminders &amp; update alerts <span aria-hidden=\"true\">→</span>",
       "hero.eyebrow": "For Windows 10 & 11 · Free & open source",
       "hero.title_html": "A little <em>island</em><br>at the top of your screen.",
-      "hero.sub": "Music and synced lyrics, a focus timer, weather, a file shelf, and notifications — all tucked into a sleek black pill at the top of your screen. Built natively in Rust as a tiny ~700 KB app that idles at 0 FPS.",
+      "hero.sub": "Music and synced lyrics, a focus timer, weather, a file shelf, and notifications — all tucked into a sleek black pill at the top of your screen. Built natively in Rust as a tiny ~900 KB app that idles at 0 FPS.",
       "hero.cta": "Download for Windows",
       "hero.cta2": "Star on GitHub",
-      "hero.meta": "v{version} · ~700 KB · No admin rights required",
+      "hero.meta": "v{version} · ~900 KB · No admin rights required",
       "hero.hint": "Hover the notch above",
       "hero.hint_touch": "Tap the notch above",
       "hero.sound_on": "Sound on",
@@ -131,13 +133,13 @@
       "mascot.sub": "After 15 seconds idle it writes “Merhaba” by hand, opens its eyes, falls asleep and waves — then wakes right up when you return.",
       "mascot.try": "Don't touch anything for 5 seconds",
 
-      "stat.size.v": "~700 KB",
+      "stat.size.v": "~900 KB",
       "stat.size.l": "single exe, no dependencies",
       "stat.cpu.v": "0 FPS",
       "stat.cpu.l": "when idle",
       "stat.native.v": "Rust",
       "stat.native.l": "Direct2D + DirectComposition",
-      "stat.pages.v": "10",
+      "stat.pages.v": "14",
       "stat.pages.l": "pages, all optional",
 
       "os.title": "Open source, through and through.",
@@ -236,7 +238,7 @@
       const key = el.getAttribute("data-i18n-html");
       const raw = dict[key] ?? STRINGS.en[key];
       if (raw === undefined) return;
-      if (/<(br|em)\b/i.test(raw)) {
+      if (/<(br|em|b|span)\b/i.test(raw)) {
         el.innerHTML = raw.replace(/\{version\}/g, () => safeVersion);
       } else {
         el.textContent = raw.replace(/\{version\}/g, () => version);
