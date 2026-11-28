@@ -23,7 +23,7 @@ use crate::droptarget::{self, DropData, DropHandler};
 use crate::mascot::Mascot;
 use crate::notch_theme as theme;
 use ada_core::anim::Spring;
-use ada_core::gfx::{Align, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
+use ada_core::gfx::{Align, Color, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
 use ada_core::pages::{self, Host, Mouse, Page};
 use ada_core::store;
 use ada_core::worker::{self, Peek, ShellCmd, Waker, WM_APP_CMD, WM_APP_WAKE};
@@ -40,6 +40,18 @@ const MENU_EXIT: usize = 2;
 const MENU_MASCOT: usize = 3;
 const MENU_MINIMAL: usize = 4;
 const SETTINGS_FILE: &str = "settings.txt";
+/// Ctrl+Tab / Ctrl+Shift+Tab page switching, registered only while the cursor is on the notch.
+const HOTKEY_NEXT: i32 = 1;
+const HOTKEY_PREV: i32 = 2;
+/// Id of the Overview page (cards of other pages), always first when shown.
+const OVERVIEW_ID: &str = "overview";
+/// Overview cards in display order with their preferred widths (DIPs); pages
+/// with a card that are not listed here follow at `OTHER_CARD_W`.
+const CARD_ORDER: &[(&str, f32)] = &[("media", 220.0), ("system", 150.0), ("calendar", 206.0)];
+const OTHER_CARD_W: f32 = 180.0;
+/// Card content inset from the card edge.
+const CARD_PAD_X: f32 = 10.0;
+const CARD_PAD_Y: f32 = 6.0;
 /// Ada-specific switches listed after the features on the Settings page.
 const ADA_FLAGS: &[pages::Flag] = &[
     pages::Flag { label: "Mascot", key: "mascot", default_on: true },
@@ -114,6 +126,23 @@ struct App {
     dragging: bool,
     /// True while a page asks to stay in view (`Page::keep_open`, e.g. a live match).
     pinned: bool,
+    /// Page index of the Overview card under the cursor.
+    card_hover: Option<usize>,
+    /// Wheel notches accumulated on the Overview (trackpads send fractions).
+    wheel_acc: f32,
+    /// True while the Ctrl+Tab hotkeys are registered.
+    hotkeys: bool,
+}
+
+/// The Overview page itself has no content: the shell draws the other pages' cards.
+struct OverviewPage;
+
+impl Page for OverviewPage {
+    fn title(&self) -> String {
+        "Overview".to_string()
+    }
+
+    fn draw(&mut self, _ctx: &mut DrawCtx, _area: Rect) {}
 }
 
 thread_local! {
@@ -135,7 +164,7 @@ impl App {
     /// Picks the notch size for the current state and animates toward it.
     fn update_targets(&mut self) {
         let (w, h) = if self.expand.target > 0.5 {
-            (theme::EXPANDED_W, theme::EXPANDED_H)
+            (self.expanded_w(), theme::EXPANDED_H)
         } else if self.peek.is_some() {
             (theme::PEEK_W, theme::PEEK_H)
         } else {
@@ -254,10 +283,15 @@ impl App {
             self.disabled = disabled;
             let off = self.disabled.clone();
             let old: Vec<(&'static str, Box<dyn Page>)> = self.page_ids.drain(..).zip(self.pages.drain(..)).collect();
-            let (ids, built): (Vec<_>, Vec<_>) =
+            let (mut ids, mut built): (Vec<_>, Vec<_>) =
                 pages::build(self.waker, pages::ALL_FEATURES, ADA_FLAGS, |id| !off.iter().any(|x| x == id), old).into_iter().unzip();
+            if built.iter().any(|p| p.card_accent().is_some()) {
+                ids.insert(0, OVERVIEW_ID);
+                built.insert(0, Box::new(OverviewPage) as Box<dyn Page>);
+            }
             self.page_ids = ids;
             self.pages = built;
+            self.card_hover = None;
             // Stay on the same page if it still exists.
             self.current = current_id
                 .and_then(|id| self.page_ids.iter().position(|x| *x == id))
@@ -279,14 +313,144 @@ impl App {
         self.reload_settings();
     }
 
+    fn on_overview(&self) -> bool {
+        self.page_ids.get(self.current) == Some(&OVERVIEW_ID)
+    }
+
+    /// Expanded panel width for the current page (the Overview is wider).
+    fn expanded_w(&self) -> f32 {
+        if self.on_overview() {
+            theme::OVERVIEW_W
+        } else {
+            theme::EXPANDED_W
+        }
+    }
+
     /// The fully expanded panel, used to lay out expanded content.
     fn expanded_panel(&self) -> Rect {
-        Rect::new((theme::WINDOW_W - theme::EXPANDED_W) / 2.0, 0.0, theme::EXPANDED_W, theme::EXPANDED_H)
+        let w = self.expanded_w();
+        Rect::new((theme::WINDOW_W - w) / 2.0, 0.0, w, theme::EXPANDED_H)
     }
 
     fn body(&self) -> Rect {
         let p = self.expanded_panel();
-        theme::BODY.offset(p.x, p.y)
+        if self.on_overview() {
+            // No arrows on the Overview: the card row uses the full width.
+            Rect::new(p.x + theme::CARD_INSET, p.y + theme::BODY.y, p.w - 2.0 * theme::CARD_INSET, theme::BODY.h)
+        } else {
+            theme::BODY.offset(p.x, p.y)
+        }
+    }
+
+    /// Overview cards: (page index, card rect) in display order, scaled to fit the body.
+    fn card_layout(&self) -> Vec<(usize, Rect)> {
+        let mut cards: Vec<(usize, f32)> = Vec::new();
+        for &(id, w) in CARD_ORDER {
+            if let Some(i) = self.page_ids.iter().position(|x| *x == id) {
+                if self.pages[i].card_accent().is_some() {
+                    cards.push((i, w));
+                }
+            }
+        }
+        for (i, page) in self.pages.iter().enumerate() {
+            let listed = CARD_ORDER.iter().any(|(id, _)| *id == self.page_ids[i]);
+            if !listed && page.card_accent().is_some() {
+                cards.push((i, OTHER_CARD_W));
+            }
+        }
+        if cards.is_empty() {
+            return Vec::new();
+        }
+        let body = self.body();
+        let gaps = theme::CARD_GAP * (cards.len() as f32 - 1.0);
+        let total: f32 = cards.iter().map(|(_, w)| w).sum();
+        let k = ((body.w - gaps) / total).max(0.0);
+        let mut x = body.x;
+        cards
+            .into_iter()
+            .map(|(i, w)| {
+                let r = Rect::new(x, body.y, w * k, body.h);
+                x += w * k + theme::CARD_GAP;
+                (i, r)
+            })
+            .collect()
+    }
+
+    /// Mouse input on the Overview: hover and clicks go to the card under the
+    /// cursor (a click the card doesn't handle opens its page); the wheel
+    /// switches pages.
+    fn overview_mouse(&mut self, ev: Mouse) -> bool {
+        let cards = self.card_layout();
+        let pt = match ev {
+            Mouse::Move(p) | Mouse::Down(p) | Mouse::Up(p) | Mouse::DoubleClick(p) | Mouse::Wheel(p, _) => Some(p),
+            Mouse::Leave => None,
+        };
+        let hit = pt.and_then(|p| cards.iter().find(|(_, r)| r.contains(p)).copied());
+        let mut redraw = false;
+        let hover = hit.map(|(i, _)| i);
+        if hover != self.card_hover {
+            if let Some((old, r)) = self.card_hover.and_then(|o| cards.iter().find(|(i, _)| *i == o).copied()) {
+                let _ = self.pages[old].on_card_mouse(Mouse::Leave, card_content(r));
+            }
+            self.card_hover = hover;
+            redraw = true;
+        }
+        if let Mouse::Wheel(_, delta) = ev {
+            self.wheel_acc += delta;
+            if self.wheel_acc.abs() >= 1.0 {
+                let step = if self.wheel_acc < 0.0 { 1 } else { -1 };
+                self.wheel_acc = 0.0;
+                self.step_page(step);
+            }
+            return true;
+        }
+        let Some((i, r)) = hit else { return redraw };
+        match self.pages[i].on_card_mouse(ev, card_content(r)) {
+            Some(changed) => redraw | changed,
+            None => {
+                if matches!(ev, Mouse::Down(_)) {
+                    self.go_to(i);
+                }
+                redraw
+            }
+        }
+    }
+
+    /// Moves `step` pages forward/back, wrapping around.
+    fn step_page(&mut self, step: isize) {
+        let n = self.pages.len() as isize;
+        if n > 0 {
+            self.go_to((self.current as isize + step).rem_euclid(n) as usize);
+        }
+    }
+
+    /// Ctrl+Tab hotkeys exist only while the cursor is on the notch, so other
+    /// apps keep their own Ctrl+Tab the rest of the time.
+    fn set_page_hotkeys(&mut self, on: bool) {
+        if on == self.hotkeys {
+            return;
+        }
+        self.hotkeys = on;
+        unsafe {
+            if on {
+                let tab = VK_TAB.0 as u32;
+                let _ = RegisterHotKey(self.hwnd, HOTKEY_NEXT, MOD_CONTROL | MOD_NOREPEAT, tab);
+                let _ = RegisterHotKey(self.hwnd, HOTKEY_PREV, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, tab);
+            } else {
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_NEXT);
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_PREV);
+            }
+        }
+    }
+
+    fn on_hotkey(&mut self, id: i32) {
+        if !self.is_expanded() || self.keyboard {
+            return;
+        }
+        self.step_page(if id == HOTKEY_PREV { -1 } else { 1 });
+        if !self.animating {
+            self.redraw();
+        }
     }
 
     fn is_expanded(&self) -> bool {
@@ -369,6 +533,7 @@ impl App {
         }
         self.update_targets();
         if !expanded {
+            self.set_page_hotkeys(false);
             self.show_next_peek();
         }
     }
@@ -379,8 +544,11 @@ impl App {
         }
         let direction = if index > self.current { 1.0 } else { -1.0 };
         self.current = index;
+        self.card_hover = None;
         self.page_shift.snap(direction);
         self.page_shift.target = 0.0;
+        // The Overview is wider than the other pages.
+        self.update_targets();
         self.start_animation();
     }
 
@@ -421,6 +589,11 @@ impl App {
         let current = self.current;
         let page_count = self.pages.len();
         let title = self.pages[current].title();
+        let overview = self.on_overview();
+        let cards = if overview { self.card_layout() } else { Vec::new() };
+        let card_hover = self.card_hover;
+        let calendar = self.page_ids.iter().position(|x| *x == "calendar");
+        let weather = self.page_ids.iter().position(|x| *x == "weather");
         let mascot = &self.mascot;
         let pages = &mut self.pages;
 
@@ -483,9 +656,10 @@ impl App {
                 x += date_w + 10.0;
                 ctx.text(&clock, Rect::new(x, 0.0, clock_w + 2.0, header.h), clock_style);
 
-                // Arrows.
+                // Arrows (the Overview uses the wheel, dots and card clicks instead).
                 let cy = body.center().y;
-                for (cx, glyph) in [(p.x + theme::ARROW_INSET, "\u{E76B}"), (p.right() - theme::ARROW_INSET, "\u{E76C}")] {
+                let arrows = [(p.x + theme::ARROW_INSET, "\u{E76B}"), (p.right() - theme::ARROW_INSET, "\u{E76C}")];
+                for (cx, glyph) in arrows.into_iter().filter(|_| !overview) {
                     let c = Point { x: cx, y: cy };
                     ctx.fill_circle(c, theme::ARROW_RADIUS, theme::CARD_HOVER);
                     let r = Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0);
@@ -508,16 +682,38 @@ impl App {
 
                 // Current page, sliding in during page changes.
                 ctx.opacity = alpha * (1.0 - page_shift.abs()).clamp(0.0, 1.0);
-                let area = body.offset(page_shift * theme::PAGE_SLIDE, 0.0);
-                ctx.push_clip(body);
-                pages[current].draw(ctx, area);
-                ctx.pop_clip();
+                let dx = page_shift * theme::PAGE_SLIDE;
+                if overview {
+                    for &(i, r) in &cards {
+                        let r = r.offset(dx, 0.0);
+                        let accent = pages[i].card_accent().unwrap_or(theme::ACCENT);
+                        draw_card_background(ctx, r, accent, card_hover == Some(i));
+                        let content = card_content(r);
+                        ctx.push_clip(r);
+                        pages[i].draw_card(ctx, content);
+                        if let (Some(c), Some(w)) = (calendar, weather) {
+                            if c == i {
+                                let band = Rect::new(content.right() - 72.0, content.y, 72.0, 22.0);
+                                pages[w].draw_summary(ctx, band);
+                            }
+                        }
+                        ctx.pop_clip();
+                    }
+                } else {
+                    let area = body.offset(dx, 0.0);
+                    ctx.push_clip(body);
+                    pages[current].draw(ctx, area);
+                    ctx.pop_clip();
+                }
                 ctx.pop_clip();
             }
         });
     }
 
     fn arrow_hit(&self, pt: Point) -> Option<isize> {
+        if self.on_overview() {
+            return None;
+        }
         let p = self.expanded_panel();
         let cy = self.body().center().y;
         let hit = |cx: f32| (pt.x - cx).hypot(pt.y - cy) <= theme::ARROW_RADIUS + 6.0;
@@ -548,6 +744,9 @@ impl App {
     }
 
     fn page_mouse(&mut self, ev: Mouse) -> bool {
+        if self.on_overview() {
+            return self.overview_mouse(ev);
+        }
         let area = self.body();
         let mut host = Host { hwnd: self.hwnd, want_keyboard: false };
         let redraw = self.pages[self.current].on_mouse(ev, area, &mut host);
@@ -595,6 +794,7 @@ impl App {
             }
             self.set_expanded(true);
         }
+        self.set_page_hotkeys(true);
         if self.is_expanded() && self.page_mouse(Mouse::Move(pt)) && !self.animating {
             self.redraw();
         }
@@ -621,7 +821,10 @@ impl App {
         if self.cursor_inside() {
             self.hovering = true;
             self.track_leave();
-        } else if !self.keyboard && !self.dragging && !self.pinned && !self.pages[self.current].editing() {
+            return;
+        }
+        self.set_page_hotkeys(false);
+        if !self.keyboard && !self.dragging && !self.pinned && !self.pages[self.current].editing() {
             self.set_expanded(false);
         }
     }
@@ -888,6 +1091,33 @@ fn draw_peek(ctx: &mut DrawCtx, panel: Rect, p: &Peek) {
     ctx.text(&p.body, Rect::new(x, mid, w, 18.0), TextStyle::new(12.0, Weight::Regular, theme::TEXT_DIM));
 }
 
+/// Content area of an Overview card (what `Page::draw_card` receives).
+fn card_content(card: Rect) -> Rect {
+    card.inset(CARD_PAD_X, CARD_PAD_Y)
+}
+
+/// Overview card background: a diagonal gradient of the page's accent over a
+/// dark base, a soft top highlight and a thin accent border.
+fn draw_card_background(ctx: &mut DrawCtx, r: Rect, accent: Color, hovered: bool) {
+    let boost = if hovered { 0.12 } else { 0.0 };
+    ctx.fill_rect(r, theme::CARD_RADIUS, Color::rgba(0.07, 0.07, 0.09, 1.0));
+    ctx.fill_rect_gradient(
+        r,
+        theme::CARD_RADIUS,
+        Point { x: r.x, y: r.y },
+        Point { x: r.right(), y: r.bottom() },
+        &[(0.0, accent.with_alpha(0.62 + boost)), (0.55, accent.with_alpha(0.26 + boost)), (1.0, accent.with_alpha(0.10 + boost))],
+    );
+    ctx.fill_rect_gradient(
+        r,
+        theme::CARD_RADIUS,
+        Point { x: r.x, y: r.y },
+        Point { x: r.x, y: r.y + r.h * 0.5 },
+        &[(0.0, Color::rgba(1.0, 1.0, 1.0, 0.10)), (1.0, Color::rgba(1.0, 1.0, 1.0, 0.0))],
+    );
+    ctx.stroke_rect(r, theme::CARD_RADIUS, accent.with_alpha(if hovered { 0.75 } else { 0.40 }), 1.0, false);
+}
+
 fn draw_battery(ctx: &mut DrawCtx, center: Point, battery: &Battery) {
     let fraction = battery.percent.map_or(1.0, |p| p as f32 / 100.0);
     let color = match battery.percent {
@@ -1031,6 +1261,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_TIMER if wparam.0 == TIMER_COLLAPSE => app.on_collapse_timer(),
             WM_TIMER if wparam.0 == TIMER_MASCOT => app.on_mascot_timer(),
             WM_TIMER if wparam.0 == TIMER_PEEK => app.on_peek_timer(),
+            WM_HOTKEY => app.on_hotkey(wparam.0 as i32),
             WM_APP_CMD => app.on_commands(),
             WM_APP_WAKE => app.on_wake(),
             WM_APP_TRAY => {
@@ -1130,6 +1361,9 @@ pub fn run() -> Result<()> {
             peek_display: None,
             dragging: false,
             pinned: false,
+            card_hover: None,
+            wheel_acc: 0.0,
+            hotkeys: false,
         };
         app.reload_settings();
         app.width.snap(app.width.target);
