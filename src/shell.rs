@@ -24,6 +24,7 @@ use crate::desktop_clock::DesktopClock;
 use crate::droptarget::{self, DropData, DropHandler};
 use crate::mascot::Mascot;
 use crate::notch_theme as theme;
+use crate::update;
 use ada_core::anim::Spring;
 use ada_core::gfx::{Align, Color, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
 use ada_core::pages::{self, Host, Mouse, Page};
@@ -44,6 +45,7 @@ const MENU_MINIMAL: usize = 4;
 const MENU_MONITOR_FIRST: usize = 5;
 /// Tray "Background" submenu ids: MENU_BG_FIRST + index into `BACKGROUNDS`.
 const MENU_BG_FIRST: usize = 40;
+const MENU_UPDATE: usize = 4_000;
 /// Expanded notch background styles: (stored value, label, panel opacity).
 /// The collapsed notch always stays solid black so it reads as a notch.
 const BACKGROUNDS: &[(&str, &str, f32)] = &[("solid", "Solid", 1.0), ("translucent", "Translucent", 0.72), ("glass", "Glass", 0.5)];
@@ -92,6 +94,7 @@ const ADA_FLAGS: &[pages::Flag] = &[
     pages::Flag { label: "Minimal notch", key: "minimal", default_on: false },
     pages::Flag { label: "Desktop clock", key: "desktopclock", default_on: false },
     pages::Flag { label: "Hide from screen sharing", key: "nocapture", default_on: true },
+    pages::Flag { label: "Check for updates", key: "updates", default_on: true },
 ];
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("Ada");
@@ -219,6 +222,8 @@ struct App {
     mascot_last: Instant,
     waker: Waker,
     minimal: bool,
+    updates_enabled: bool,
+    update_countdown: u32,
     disabled: Vec<String>,
     /// Index of the page whose live activity the collapsed notch shows.
     activity: Option<usize>,
@@ -397,6 +402,7 @@ impl App {
         let first_load = self.pages.is_empty();
         self.mascot_enabled = settings.get("mascot").map_or(true, |v| v != "0");
         self.minimal = settings.get("minimal").is_some_and(|v| v == "1");
+        self.updates_enabled = settings.get("updates").map_or(true, |v| v != "0");
         let bg = settings.get(BG_KEY).map(String::as_str);
         self.background_chosen = bg.is_some();
         self.background = BACKGROUNDS
@@ -1285,6 +1291,13 @@ impl App {
 
     fn on_tick(&mut self) {
         self.guard_z_order();
+        if self.updates_enabled {
+            self.update_countdown = self.update_countdown.saturating_sub(1);
+            if self.update_countdown == 0 {
+                update::check_now();
+                self.update_countdown = 6 * 60 * 60;
+            }
+        }
         if let Some(clock) = &mut self.desktop_clock {
             clock.tick();
         }
@@ -1395,6 +1408,13 @@ impl App {
     fn show_tray_menu(&mut self) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
+            let available = if self.updates_enabled { update::available() } else { None };
+            if let Some(update) = &available {
+                let label = HSTRING::from(format!("Download Ada {}", update.version));
+                let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATE, &label);
+                let _ = SetMenuDefaultItem(menu, MENU_UPDATE as u32, 0);
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
             let startup_flags = if startup_enabled() { MF_STRING | MF_CHECKED } else { MF_STRING };
             let _ = AppendMenuW(menu, startup_flags, MENU_STARTUP, w!("Start with Windows"));
             let mascot_flags = if self.mascot_enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -1443,6 +1463,11 @@ impl App {
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.hwnd, None);
             let _ = DestroyMenu(menu);
             match cmd.0 as usize {
+                MENU_UPDATE => {
+                    if let Some(update) = available {
+                        let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(update.url), None, None, SW_SHOWNORMAL);
+                    }
+                }
                 MENU_STARTUP => set_startup(!startup_enabled()),
                 MENU_MASCOT => {
                     let value = if self.mascot_enabled { "0" } else { "1" };
@@ -1893,6 +1918,8 @@ pub fn run() -> Result<()> {
             mascot_last: Instant::now(),
             waker,
             minimal: false,
+            updates_enabled: true,
+            update_countdown: 10,
             disabled: Vec::new(),
             activity: None,
             peeks: VecDeque::new(),

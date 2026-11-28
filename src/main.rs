@@ -5,6 +5,7 @@ mod droptarget;
 mod mascot;
 mod notch_theme;
 mod shell;
+mod update;
 
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
