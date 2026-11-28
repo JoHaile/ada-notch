@@ -143,6 +143,25 @@ pub trait Page {
     fn activity_animating(&self) -> bool {
         false
     }
+
+    /// Accent color of this page's card on the Overview page; `None` = no card.
+    /// The shell paints the card background (a gradient of this color) and
+    /// border, then calls [`Page::draw_card`] for the content.
+    fn card_accent(&self) -> Option<Color> {
+        None
+    }
+
+    /// Draws the Overview card content inside `area` (window DIPs, already
+    /// inset from the card edge; about 180..230 x 76 DIP). Keep it glanceable:
+    /// one big value or line, one secondary line, at most a few controls.
+    fn draw_card(&mut self, _ctx: &mut DrawCtx, _area: Rect) {}
+
+    /// Mouse input inside the card `area` (same rect as `draw_card`).
+    /// `Some(redraw)` = handled here (e.g. a play button); `None` = not
+    /// handled, and on a click the shell opens this page instead.
+    fn on_card_mouse(&mut self, _ev: Mouse, _area: Rect) -> Option<bool> {
+        None
+    }
 }
 
 /// See [`Page::activity`].
