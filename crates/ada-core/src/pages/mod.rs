@@ -17,6 +17,7 @@ mod football;
 mod games;
 mod media;
 mod notifications;
+mod opencode;
 mod privacy;
 mod reminders;
 mod settings;
@@ -221,6 +222,7 @@ pub const ALL_FEATURES: &[Feature] = &[
     Feature { id: "football", label: "Football", make: |w| Box::new(football::FootballPage::new(w)) },
     Feature { id: "system", label: "System monitor", make: |w| Box::new(system::SystemPage::new(w)) },
     Feature { id: "claude", label: "Claude usage", make: |w| Box::new(claude::ClaudePage::new(w)) },
+    Feature { id: "opencode", label: "OpenCode usage", make: |w| Box::new(opencode::OpenCodePage::new(w)) },
     Feature { id: "notifications", label: "Notifications", make: |w| Box::new(notifications::NotificationsPage::new(w)) },
     Feature { id: "privacy", label: "Camera & mic", make: |w| Box::new(privacy::PrivacyPage::new(w)) },
     Feature { id: "games", label: "Game downloads", make: |w| Box::new(games::GamesPage::new(w)) },

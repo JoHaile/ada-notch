@@ -46,6 +46,7 @@ const MENU_MONITOR_FIRST: usize = 5;
 /// Tray "Background" submenu ids: MENU_BG_FIRST + index into `BACKGROUNDS`.
 const MENU_BG_FIRST: usize = 40;
 const MENU_UPDATE: usize = 4_000;
+const MENU_SETTINGS: usize = 4_001;
 /// Expanded notch background styles: (stored value, label, panel opacity).
 /// The collapsed notch always stays solid black so it reads as a notch.
 const BACKGROUNDS: &[(&str, &str, f32)] = &[("solid", "Solid", 1.0), ("translucent", "Translucent", 0.72), ("glass", "Glass", 0.5)];
@@ -67,6 +68,7 @@ const CARD_WIDTHS: &[(&str, f32)] = &[
     ("system", 150.0),
     ("calendar", 206.0),
     ("claude", 156.0),
+    ("opencode", 156.0),
     ("football", 196.0),
     ("weather", 160.0),
     ("focus", 170.0),
@@ -75,7 +77,9 @@ const CARD_WIDTHS: &[(&str, f32)] = &[
 ];
 const OTHER_CARD_W: f32 = 180.0;
 /// Cards shown until the user picks their own (setting `overview_cards`).
-const DEFAULT_CARDS: &[&str] = &["media", "system", "calendar", "claude"];
+const DEFAULT_CARDS: &[&str] = &["media", "system", "calendar", "opencode"];
+/// Features that start disabled on a fresh config (used when `disabled` key is absent).
+const DEFAULT_DISABLED: &[&str] = &["claude"];
 const CARDS_KEY: &str = "overview_cards";
 /// More than this would make the cards too narrow to read.
 const MAX_CARDS: usize = 4;
@@ -254,6 +258,8 @@ struct App {
     picker_open: bool,
     /// Page ids of the Overview cards in order (`None` = `DEFAULT_CARDS`).
     overview_cards: Option<Vec<String>>,
+    /// Per-feature size multipliers for Overview cards (`size_<id>`, default 1.0).
+    card_scales: Vec<(String, f32)>,
     /// True while the Overview shows the card editor instead of the cards.
     card_editing: bool,
     /// Editor chip under the cursor: (page index, cursor on its "move left" zone).
@@ -415,6 +421,11 @@ impl App {
         self.overview_cards = settings
             .get(CARDS_KEY)
             .map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
+        // per-feature Overview card size (`size_<id>`, default 1.0, clamped 0.6..1.8)
+        self.card_scales = pages::ALL_FEATURES
+            .iter()
+            .map(|f| (f.id.to_string(), crate::settings_window::feature_size(&settings, f.id)))
+            .collect();
         let want_clock = settings.get("desktopclock").is_some_and(|v| v == "1");
         if want_clock && self.desktop_clock.is_none() {
             self.desktop_clock = DesktopClock::new().ok();
@@ -433,14 +444,18 @@ impl App {
         let disabled: Vec<String> = settings
             .get(pages::DISABLED_KEY)
             .map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
-            .unwrap_or_default();
+            .unwrap_or_else(|| DEFAULT_DISABLED.iter().map(|s| s.to_string()).collect());
         if disabled != self.disabled || first_load {
             let current_id = self.page_ids.get(self.current).copied();
             self.disabled = disabled;
             let off = self.disabled.clone();
             let old: Vec<(&'static str, Box<dyn Page>)> = self.page_ids.drain(..).zip(self.pages.drain(..)).collect();
+            let ordered_features: Vec<pages::Feature> = crate::settings_window::ordered_ids(&settings)
+                .into_iter()
+                .filter_map(|id| pages::ALL_FEATURES.iter().find(|f| f.id == id).copied())
+                .collect();
             let (mut ids, mut built): (Vec<_>, Vec<_>) =
-                pages::build(self.waker, pages::ALL_FEATURES, ADA_FLAGS, ADA_CHOICES, |id| !off.iter().any(|x| x == id), old)
+                pages::build(self.waker, &ordered_features, ADA_FLAGS, ADA_CHOICES, |id| !off.iter().any(|x| x == id), old)
                     .into_iter()
                     .unzip();
             if built.iter().any(|p| p.card_accent().is_some()) {
@@ -1456,6 +1471,7 @@ impl App {
                 }
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Exit"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -1477,6 +1493,9 @@ impl App {
                 MENU_MINIMAL => {
                     let value = if self.minimal { "0" } else { "1" };
                     self.set_setting("minimal", value);
+                }
+                MENU_SETTINGS => {
+                    let _ = crate::settings_window::open();
                 }
                 MENU_EXIT => {
                     let _ = DestroyWindow(self.hwnd);
@@ -1933,6 +1952,7 @@ pub fn run() -> Result<()> {
             background_preview: None,
             picker_open: false,
             overview_cards: None,
+        card_scales: Vec::new(),
             card_editing: false,
             chip_hover: None,
             wheel_acc: 0.0,

@@ -4,6 +4,7 @@ mod desktop_clock;
 mod droptarget;
 mod mascot;
 mod notch_theme;
+mod settings_window;
 mod shell;
 mod update;
 

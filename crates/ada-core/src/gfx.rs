@@ -117,7 +117,9 @@ pub enum Align {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Font {
     Ui,
-    /// "Segoe Fluent Icons"; pass glyphs such as "\u{E8B7}" as the text.
+    /// Icon font; pass glyphs such as "\u{E8B7}" as the text.
+    /// Resolves to "Segoe Fluent Icons" (Windows 11) when installed,
+    /// falling back to "Segoe MDL2 Assets" (Windows 10) / "Segoe UI Symbol".
     Icons,
     /// "Segoe UI Emoji", drawn in color (e.g. weather symbols).
     Emoji,
@@ -178,6 +180,10 @@ struct Resources {
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
     /// Decoded images keyed by the address of their embedded bytes.
     images: RefCell<HashMap<usize, ID2D1Bitmap>>,
+    /// UI font family that exists on this system ("Segoe UI Variable Text" -> "Segoe UI").
+    ui_family: PCWSTR,
+    /// Icon font family that exists on this system ("Segoe Fluent Icons" -> "Segoe MDL2 Assets" -> "Segoe UI Symbol").
+    icon_family: PCWSTR,
 }
 
 impl Resources {
@@ -192,8 +198,8 @@ impl Resources {
             return Ok(f.clone());
         }
         let family = match style.font {
-            Font::Ui => w!("Segoe UI Variable Text"),
-            Font::Icons => w!("Segoe Fluent Icons"),
+            Font::Ui => self.ui_family,
+            Font::Icons => self.icon_family,
             Font::Emoji | Font::EmojiMono => w!("Segoe UI Emoji"),
             Font::Script => w!("Segoe Script"),
         };
@@ -226,6 +232,26 @@ impl Resources {
             self.formats.borrow_mut().insert(key, f.clone());
             Ok(f)
         }
+    }
+}
+
+/// Returns the first font family in `candidates` that is installed on this system,
+/// or `candidates[0]` if none match (DirectWrite then does its own fallback).
+fn first_family(dwrite: &IDWriteFactory, candidates: &[PCWSTR]) -> PCWSTR {
+    debug_assert!(!candidates.is_empty());
+    unsafe {
+        let mut collection: Option<IDWriteFontCollection> = None;
+        if dwrite.GetSystemFontCollection(&mut collection, false).is_err() {
+            return candidates[0];
+        }
+        let Some(collection) = collection else { return candidates[0] };
+        for &name in candidates {
+            let (mut index, mut exists) = (0u32, BOOL(0));
+            if collection.FindFamilyName(name, &mut index, &mut exists).is_ok() && exists.as_bool() {
+                return name;
+            }
+        }
+        candidates[0]
     }
 }
 
@@ -323,6 +349,16 @@ impl Gfx {
             let dash_stroke = base.CreateStrokeStyle(&stroke, Some(&[4.0, 3.0]))?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
+            // Pick font families that actually exist on this system. On Windows 10
+            // "Segoe Fluent Icons" and "Segoe UI Variable Text" are absent; asking
+            // DirectWrite for them silently falls back to a font without the glyphs,
+            // which renders icons as empty rectangles. See `Font::Icons`.
+            let ui_family = first_family(&dwrite, &[w!("Segoe UI Variable Text"), w!("Segoe UI")]);
+            let icon_family = first_family(
+                &dwrite,
+                &[w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets"), w!("Segoe UI Symbol")],
+            );
+
             Ok(Self {
                 dc,
                 swap,
@@ -337,6 +373,8 @@ impl Gfx {
                     dash_stroke,
                     formats: RefCell::new(HashMap::new()),
                     images: RefCell::new(HashMap::new()),
+                    ui_family,
+                    icon_family,
                 },
             })
         }

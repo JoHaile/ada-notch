@@ -99,6 +99,14 @@ Native Rust · ~700 KB · 0 FPS when idle</p>
       Turn any page on or off; minimal-notch mode shrinks the idle pill into an unobtrusive compact strip; tray menu for <i>Start with Windows</i>, mascot, minimal mode, and <i>Exit</i>.
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/system.png" width="40" alt="OpenCode usage"><br>
+      <b>OpenCode usage</b><br>
+      Today's activity and token usage from a running <a href="https://opencode.ai">OpenCode</a> server, plus OpenCode Go allowance meters when the workspace has one (reads the local server API; no setup).
+    </td>
+    <td width="50%" valign="top"></td>
+  </tr>
 </table>
 
 Every page can be turned on or off individually in **Settings**; disabled pages never start in the background.
@@ -149,10 +157,12 @@ Settings live in `%APPDATA%\Ada\settings.txt` (plain text, one `key=value` per l
 
 | Key | Description |
 | --- | --- |
-| `disabled` | Comma-separated page IDs to turn off: `media`, `shelf`, `todo`, `clipboard`, `calendar`, `focus`, `reminders`, `weather`, `football`, `system`, `claude`, `notifications`, `privacy`, `games` |
+| `disabled` | Comma-separated page IDs to turn off: `media`, `shelf`, `todo`, `clipboard`, `calendar`, `focus`, `reminders`, `weather`, `football`, `system`, `claude`, `opencode`, `notifications`, `privacy`, `games`. `claude` is off by default. |
 | `mascot` | `0` turns the idle mascot off |
 | `minimal` | `1` enables minimal-notch mode |
-| `overview_cards` | Comma-separated page IDs shown on the Overview, in order (max 4; default `media,system,calendar,claude`) |
+| `overview_cards` | Comma-separated page IDs shown on the Overview, in order (max 4; default `media,system,calendar,opencode`) |
+| `feature_order` | Comma-separated page IDs controlling page order (set by the separate **Settings** window; unknown ids skipped, missing ids appended) |
+| `size_<id>` | Per-feature size multiplier `0.6`-`1.8` (default `1.0`) for a page; currently scales its Overview card width (set by the separate **Settings** window) |
 | `background` | `solid`, `translucent`, or `glass` (expanded notch background) |
 | `nocapture` | `0` shows the notch in screen shares/recordings (default hidden) |
 | `desktopclock` | `1` shows the desktop clock |
@@ -161,6 +171,7 @@ Settings live in `%APPDATA%\Ada\settings.txt` (plain text, one `key=value` per l
 | `football_team` | ESPN team ID (default `1895` = Beşiktaş) |
 | `football_keep_open` | `0` = don't keep the notch open during a live match |
 | `claude_usage_file` | Path to the Claude usage JSON file |
+| `opencode_url` | Base URL of a running OpenCode server (e.g. `http://127.0.0.1:4096`); skips auto-discovery. `ADA_OPENCODE_URL` env also works |
 
 ### Claude usage
 
@@ -189,6 +200,7 @@ Everything stays local in `%APPDATA%\Ada` (and `%LOCALAPPDATA%\Ada` for caches a
 - **Football** — Match schedules, live scores, and crests from ESPN
 - **Update check** — Queries the GitHub API for the latest release at startup and every 6 hours; turn it off in Settings > Check for updates.
 - **Clipboard history** — Stored only locally in `%APPDATA%\Ada\clipboard.txt`; content marked private by password managers is never recorded.
+- **OpenCode usage** — When enabled, talks only to a local OpenCode server on `127.0.0.1`, reading its `service.json` password from `%USERPROFILE%\.config\opencode`; no telemetry. Requests are sent only to loopback; nothing is stored on disk.
 
 ## Build from source
 
