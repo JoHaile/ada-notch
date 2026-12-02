@@ -7,18 +7,25 @@
 //! Notifications that already existed at startup are listed without a peek.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
+use windows::Win32::UI::Shell::{
+    ApplicationActivationManager, IApplicationActivationManager, ShellExecuteW, AO_NONE,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
 
-use crate::gfx::{Align, DrawCtx, Rect, TextStyle, Weight};
+use crate::gfx::{Align, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::pages::{Host, Mouse, Page};
 use crate::theme;
-use crate::worker::{self, Peek, Waker};
+use crate::worker::{self, Peek, PeekAction, Waker};
 
 const MAX_ITEMS: usize = 20;
 const POLL_EVERY: Duration = Duration::from_secs(2);
@@ -29,12 +36,20 @@ const FILETIME_TO_UNIX_SECS: i64 = 11_644_473_600;
 
 const TOP_H: f32 = 18.0;
 const GAP: f32 = 2.0;
-const ROW_H: f32 = 36.0;
+const ROW_H: f32 = 42.0;
 const CLEAR_W: f32 = 44.0;
 const CLEAR_H: f32 = 16.0;
+/// How long a failed open note replaces the header summary.
+const NOTE_LIFETIME: Duration = Duration::from_secs(3);
+/// Every notification open click is recorded here, in `store::local_dir()`.
+const OPEN_LOG: &str = "notifications-open.log";
+/// The log is recreated once it grows past this size.
+const OPEN_LOG_MAX: u64 = 32 * 1024;
 
 struct Item {
     app: String,
+    /// AppUserModelId of the app that raised the toast (empty if unknown).
+    app_id: String,
     title: String,
     body: String,
     /// Unix seconds.
@@ -64,6 +79,11 @@ pub struct NotificationsPage {
     scroll: f32,
     list_h: f32,
     hover_clear: bool,
+    /// Index into `items` of the row under the cursor.
+    hover_row: Option<usize>,
+    /// Short message shown instead of the summary (a failed open), with the
+    /// time it was set.
+    note: Option<(String, Instant)>,
     /// Minute the relative times were last drawn for (to refresh labels).
     last_minute: i64,
 }
@@ -101,6 +121,8 @@ impl NotificationsPage {
             scroll: 0.0,
             list_h: ROW_H,
             hover_clear: false,
+            hover_row: None,
+            note: None,
             last_minute: now_secs() / 60,
         }
     }
@@ -111,6 +133,128 @@ impl NotificationsPage {
 
     fn clamp_scroll(&mut self) {
         self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+    }
+
+    /// Row under `p`, as an index into `items`.
+    fn row_at(&self, p: Point, list: Rect) -> Option<usize> {
+        if !list.contains(p) {
+            return None;
+        }
+        let i = ((p.y - list.y + self.scroll) / ROW_H).floor();
+        (i >= 0.0).then_some(i as usize).filter(|&i| i < self.items.len())
+    }
+}
+
+/// Opens the app that raised a notification, the way clicking the Windows
+/// toast would. Tries every way Windows knows to start an app, then falls back
+/// to the Action Center so a click always does something visible. Returns true
+/// only when the app itself was launched.
+pub fn open_app(app_id: &str) -> bool {
+    let app_id = app_id.trim();
+    let mut tried = String::new();
+    let opened = launch(app_id, &mut tried);
+    if !opened {
+        // Before logging, so the log says whether this fallback worked.
+        let center = open_action_center();
+        step(&mut tried, "actioncenter", center);
+    }
+    log_open(app_id, opened, &tried);
+    opened
+}
+
+/// Appends `name=ok` or `name=fail` and returns `ok`.
+fn step(tried: &mut String, name: &str, ok: bool) -> bool {
+    tried.push_str(name);
+    tried.push_str(if ok { "=ok " } else { "=fail " });
+    ok
+}
+
+/// The steps that start the app itself; `tried` records the outcome of each so
+/// the winning (or failing) path can be logged.
+fn launch(app_id: &str, tried: &mut String) -> bool {
+    // An id that is already an exe: a path, or a bare name Windows resolves
+    // through App Paths / PATH.
+    if step(tried, "exe", looks_like_exe(app_id) && shell_open(app_id)) {
+        return true;
+    }
+    // What the Start menu uses: works for packaged and registered-unpackaged apps.
+    if step(tried, "activate", !app_id.is_empty() && activate(app_id)) {
+        return true;
+    }
+    if step(tried, "appsfolder", !app_id.is_empty() && shell_open(&format!("shell:AppsFolder\\{app_id}"))) {
+        return true;
+    }
+    // Last chance for the app itself: a bare exe name from a path-like id.
+    if step(tried, "derived", derived_exe(app_id).is_some_and(|exe| shell_open(&exe))) {
+        return true;
+    }
+    false
+}
+
+fn looks_like_exe(app_id: &str) -> bool {
+    !app_id.is_empty() && Path::new(app_id).extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+/// `C:\\Apps\\Thing.exe` also gives `Thing.exe`, which a bare ShellExecute can
+/// still find; packaged ids (`Name_publisher!App`) never name an exe.
+fn derived_exe(app_id: &str) -> Option<String> {
+    if app_id.contains('!') {
+        return None;
+    }
+    let base = app_id.rsplit(['\\', '/']).next()?;
+    (base.len() < app_id.len() && base.to_ascii_lowercase().ends_with(".exe")).then(|| base.to_string())
+}
+
+/// Shell-executes `target`; values <= 32 are ShellExecute error codes.
+fn shell_open(target: &str) -> bool {
+    unsafe {
+        ShellExecuteW(None, &HSTRING::from("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL).0
+            as isize
+            > 32
+    }
+}
+
+/// `IApplicationActivationManager::ActivateApplication`: the Start-menu path.
+/// The UI thread already ran `OleInitialize`, so this can be called inline;
+/// any failure just means the caller tries the next step.
+fn activate(app_id: &str) -> bool {
+    unsafe {
+        let Ok(manager) = CoCreateInstance::<_, IApplicationActivationManager>(
+            &ApplicationActivationManager,
+            None,
+            CLSCTX_LOCAL_SERVER,
+        ) else {
+            return false;
+        };
+        manager.ActivateApplication(&HSTRING::from(app_id), PCWSTR::null(), AO_NONE).is_ok()
+    }
+}
+
+/// Windows Action Center, so a click that cannot find its app still shows something.
+fn open_action_center() -> bool {
+    if shell_open("ms-actioncenter:") {
+        return true;
+    }
+    let file = HSTRING::from("explorer.exe");
+    let args = HSTRING::from("ms-actioncenter:");
+    let arg_ptr = PCWSTR::from_raw(args.as_ptr());
+    unsafe {
+        ShellExecuteW(None, &HSTRING::from("open"), &file, Some(&arg_ptr), None, SW_SHOWNORMAL).0 as isize > 32
+    }
+}
+
+/// Records every open click, successful or not, so what happened is visible
+/// without a debugger: timestamp, result, app id and the step that decided it.
+fn log_open(app_id: &str, opened: bool, tried: &str) {
+    let path = crate::store::local_dir().join(OPEN_LOG);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > OPEN_LOG_MAX) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let result = if opened { "opened" } else { "failed" };
+    let line = format!("{}\t{}\t{:?}\t{}\n", now_secs(), result, app_id, tried.trim_end());
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -144,6 +288,10 @@ impl Page for NotificationsPage {
     }
 
     fn tick(&mut self) -> bool {
+        if self.note.as_ref().is_some_and(|(_, at)| at.elapsed() >= NOTE_LIFETIME) {
+            self.note = None;
+            return true;
+        }
         let minute = now_secs() / 60;
         if minute != self.last_minute {
             self.last_minute = minute;
@@ -175,7 +323,14 @@ impl Page for NotificationsPage {
             1 => "1 recent".to_string(),
             n => format!("{n} recent"),
         };
-        ctx.text(&summary, Rect::new(top.x + 2.0, top.y, (top.w - CLEAR_W - 6.0).max(0.0), top.h), TextStyle::new(10.0, Weight::Regular, theme::TEXT_FAINT));
+        // A failed open replaces the summary for a moment, so a click never
+        // looks like it did nothing.
+        let note = self.note.as_ref().filter(|(_, at)| at.elapsed() < NOTE_LIFETIME).map(|(text, _)| text.as_str());
+        let (header, color) = match note {
+            Some(text) => (text, theme::WARN),
+            None => (summary.as_str(), theme::TEXT_FAINT),
+        };
+        ctx.text(&header, Rect::new(top.x + 2.0, top.y, (top.w - CLEAR_W - 6.0).max(0.0), top.h), TextStyle::new(10.0, Weight::Regular, color));
         if count > 0 {
             ctx.fill_rect(clear, CLEAR_H / 2.0, if self.hover_clear { theme::CARD_HOVER } else { theme::CARD });
             ctx.text("Clear", clear, TextStyle::new(10.0, Weight::Medium, theme::TEXT_DIM).align(Align::Center));
@@ -196,7 +351,8 @@ impl Page for NotificationsPage {
             }
             let item = &self.items[i];
             let row = Rect::new(list.x, y, list.w, ROW_H - 2.0);
-            ctx.fill_rect(row, 8.0, theme::CARD);
+            let fill = if self.hover_row == Some(i) { theme::CARD_HOVER } else { theme::CARD };
+            ctx.fill_rect(row, 8.0, fill);
 
             let inner = row.inset(8.0, 1.0);
             let time_w = 28.0;
@@ -213,13 +369,13 @@ impl Page for NotificationsPage {
             );
             ctx.text(
                 &item.title,
-                Rect::new(inner.x, inner.y + 10.0, inner.w, 14.0),
+                Rect::new(inner.x, inner.y + 11.0, inner.w, 15.0),
                 TextStyle::new(12.5, Weight::Bold, theme::TEXT),
             );
             if !item.body.is_empty() {
                 ctx.text(
                     &item.body,
-                    Rect::new(inner.x, inner.y + 22.0, inner.w, 12.0),
+                    Rect::new(inner.x, inner.y + 26.0, inner.w, 12.0),
                     TextStyle::new(11.5, Weight::Regular, theme::TEXT_DIM),
                 );
             }
@@ -235,17 +391,31 @@ impl Page for NotificationsPage {
         self.list_h = list.h;
         match ev {
             Mouse::Move(p) => {
-                let hover = !self.items.is_empty() && clear.contains(p);
-                let changed = hover != self.hover_clear;
-                self.hover_clear = hover;
+                let hover_clear = !self.items.is_empty() && clear.contains(p);
+                let hover_row = if hover_clear { None } else { self.row_at(p, list) };
+                let changed = hover_clear != self.hover_clear || hover_row != self.hover_row;
+                self.hover_clear = hover_clear;
+                self.hover_row = hover_row;
                 changed
             }
-            Mouse::Leave => std::mem::take(&mut self.hover_clear),
+            Mouse::Leave => {
+                let changed = self.hover_clear || self.hover_row.is_some();
+                self.hover_clear = false;
+                self.hover_row = None;
+                changed
+            }
             Mouse::Down(p) => {
                 if !self.items.is_empty() && clear.contains(p) {
                     self.items.clear();
                     self.scroll = 0.0;
                     self.hover_clear = false;
+                    self.hover_row = None;
+                    true
+                } else if let Some(i) = self.row_at(p, list) {
+                    let (app_id, app) = (self.items[i].app_id.clone(), self.items[i].app.clone());
+                    if !open_app(&app_id) {
+                        self.note = Some((format!("Couldn't open {app}"), Instant::now()));
+                    }
                     true
                 } else {
                     false
@@ -258,6 +428,7 @@ impl Page for NotificationsPage {
                 let before = self.scroll;
                 self.scroll -= delta * ROW_H;
                 self.clamp_scroll();
+                self.hover_row = None;
                 self.scroll != before
             }
             Mouse::DoubleClick(_) | Mouse::Up(_) => false,
@@ -365,6 +536,7 @@ fn watch(tx: Sender<Msg>, waker: Waker) {
                 title: if item.title.is_empty() { item.app.clone() } else { format!("{}: {}", item.app, item.title) },
                 body: item.body.clone(),
                 seconds: 5.0,
+                action: (!item.app_id.is_empty()).then(|| PeekAction::OpenApp(item.app_id.clone())),
             });
             let _ = tx.send(Msg::New(item));
         }
@@ -391,6 +563,7 @@ fn parse(n: &windows::UI::Notifications::UserNotification) -> Option<Item> {
         .and_then(|d| d.DisplayName())
         .map(|s| s.to_string())
         .unwrap_or_default();
+    let app_id = n.AppInfo().and_then(|a| a.AppUserModelId()).map(|s| s.to_string()).unwrap_or_default();
     let mut texts: Vec<String> = Vec::new();
     if let Ok(binding_name) = KnownNotificationBindings::ToastGeneric() {
         let binding = n.Notification().and_then(|x| x.Visual()).and_then(|v| v.GetBinding(&binding_name));
@@ -418,5 +591,5 @@ fn parse(n: &windows::UI::Notifications::UserNotification) -> Option<Item> {
         .map(|t| t.UniversalTime / 10_000_000 - FILETIME_TO_UNIX_SECS)
         .unwrap_or_else(|_| now_secs());
     let app = if app.is_empty() { "Notification".to_string() } else { app };
-    Some(Item { app, title, body, time })
+    Some(Item { app, app_id, title, body, time })
 }

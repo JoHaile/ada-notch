@@ -200,6 +200,40 @@ fn format_line(r: &Reminder) -> String {
     format!("{}\t{}\t{}\t{}", format_datetime(r.due), r.repeat.code(), u8::from(r.fired), clean.trim())
 }
 
+/// Finds a multi-word day phrase in `norm` (unused tokens): returns
+/// `(start_index, word_count, days_from_today)`.
+///
+/// - `this weekend` / `this week` / `next week` (English + Turkish equivalents).
+fn find_day_phrase(norm: &[String], used: &[bool], wd: u32) -> Option<(usize, usize, i64)> {
+    let wd = wd as i64;
+    // (first word, second word, days_from_today)
+    let phrases: &[(&str, &str, i64)] = &[
+        // This weekend: upcoming Saturday; on the weekend itself, today.
+        ("this", "weekend", if wd >= 5 { 0 } else { 5 - wd }),
+        ("this", "week", 6 - wd),                 // end of current week (Sunday)
+        ("next", "week", 7 - wd),                 // Monday of next week
+        ("bu", "hafta", 6 - wd),                  // Turkish: this week
+        ("hafta", "sonu", if wd >= 5 { 0 } else { 5 - wd }), // Turkish: weekend
+        ("gelecek", "hafta", 7 - wd),             // Turkish: next week
+    ];
+    for i in 0..norm.len().saturating_sub(1) {
+        if used[i] || used[i + 1] {
+            continue;
+        }
+        for (a, b, off) in phrases {
+            if norm[i] == *a && norm[i + 1] == *b {
+                return Some((i, 2, *off));
+            }
+        }
+    }
+    None
+}
+
+/// Finds an explicit `HH:MM` clock time anywhere in `s`.
+fn find_clock(s: &str) -> Option<(u32, u32)> {
+    s.split_whitespace().filter_map(|t| parse_hhmm(strip_punct(t))).next()
+}
+
 /// First occurrence of a repeating reminder strictly after `now`.
 fn next_occurrence(mut due: i64, repeat: Repeat, now: i64) -> i64 {
     match repeat {
@@ -344,13 +378,16 @@ fn parse_reminder(input: &str, now: i64) -> Option<ParsedReminder> {
         i += 1;
     }
 
-    // 2. Relative durations ("in 10m", "in 2h", "10dk", "2 saat", "30 dakika sonra").
+    // 2. Relative durations ("in 10m", "in 2h", "1 hour after", "after 1 hour",
+    //    "1 hour later", "10dk", "2 saat", "30 dakika sonra").
+    let is_after = |w: &str| w == "sonra" || w == "after" || w == "later";
     let mut rel_mins: Option<i64> = None;
     for i in 0..norm.len() {
         if used[i] {
             continue;
         }
-        if norm[i] == "in" && i + 1 < norm.len() && !used[i + 1] {
+        // "after 1 hour" / "after 2 hours" / "later 1h".
+        if (norm[i] == "in" || norm[i] == "after" || norm[i] == "later") && i + 1 < norm.len() && !used[i + 1] {
             if let Some(m) = parse_attached_duration(&norm[i + 1], true) {
                 rel_mins = Some(m);
                 used[i] = true;
@@ -363,6 +400,9 @@ fn parse_reminder(input: &str, now: i64) -> Option<ParsedReminder> {
                     used[i] = true;
                     used[i + 1] = true;
                     used[i + 2] = true;
+                    if i + 3 < norm.len() && !used[i + 3] && is_after(&norm[i + 3]) {
+                        used[i + 3] = true;
+                    }
                     break;
                 }
             }
@@ -376,7 +416,8 @@ fn parse_reminder(input: &str, now: i64) -> Option<ParsedReminder> {
             if let Some(m) = parse_attached_duration(&norm[i], false) {
                 rel_mins = Some(m);
                 used[i] = true;
-                if i + 1 < norm.len() && !used[i + 1] && norm[i + 1] == "sonra" {
+                // trailing connector: "1h sonra", "1 hour after", "1 hour later".
+                if i + 1 < norm.len() && !used[i + 1] && is_after(&norm[i + 1]) {
                     used[i + 1] = true;
                 }
                 break;
@@ -386,7 +427,7 @@ fn parse_reminder(input: &str, now: i64) -> Option<ParsedReminder> {
                     rel_mins = Some(n * mult);
                     used[i] = true;
                     used[i + 1] = true;
-                    if i + 2 < norm.len() && !used[i + 2] && norm[i + 2] == "sonra" {
+                    if i + 2 < norm.len() && !used[i + 2] && is_after(&norm[i + 2]) {
                         used[i + 2] = true;
                     }
                     break;
@@ -398,19 +439,28 @@ fn parse_reminder(input: &str, now: i64) -> Option<ParsedReminder> {
     // 3. Explicit day + clock time ("tomorrow 9:00", "yarın 9:00", "at 14:30", "14:30").
     let mut due: Option<i64> = rel_mins.map(|m| now + m);
     if due.is_none() {
-        let mut day_offset: Option<i64> = None;
+        let today = day_of(now);
+        let wd = weekday_mon0(today);
+        let mut target_day: Option<i64> = None;
+        // Consume a multi-word day phrase first so it doesn't shadow shorter words.
+        if let Some((start, len, offset)) = find_day_phrase(&norm, &used, wd) {
+            target_day = Some(today + offset);
+            for k in 0..len {
+                used[start + k] = true;
+            }
+        }
         for i in 0..norm.len() {
-            if used[i] {
+            if used[i] || target_day.is_some() {
                 continue;
             }
             match norm[i].as_str() {
                 "tomorrow" | "yarin" => {
-                    day_offset = Some(1);
+                    target_day = Some(today + 1);
                     used[i] = true;
                     break;
                 }
                 "today" | "bugun" => {
-                    day_offset = Some(0);
+                    target_day = Some(today);
                     used[i] = true;
                     break;
                 }
@@ -431,15 +481,14 @@ fn parse_reminder(input: &str, now: i64) -> Option<ParsedReminder> {
                 break;
             }
         }
-        let today = day_of(now);
-        due = match (day_offset, clock) {
-            (Some(1), Some((h, m))) => Some((today + 1) * 1440 + i64::from(h) * 60 + i64::from(m)),
-            (Some(0) | None, Some((h, m))) => {
+        due = match (target_day, clock) {
+            (Some(d), Some((h, m))) => Some(d * 1440 + i64::from(h) * 60 + i64::from(m)),
+            (Some(d), None) => Some(d * 1440 + 9 * 60),
+            (None, Some((h, m))) => {
                 let candidate = today * 1440 + i64::from(h) * 60 + i64::from(m);
                 Some(if candidate <= now { candidate + 1440 } else { candidate })
             }
-            (Some(1), None) => Some((today + 1) * 1440 + 9 * 60),
-            _ => None,
+            (None, None) => None,
         };
     }
 
@@ -482,18 +531,79 @@ fn parse_reminder(input: &str, now: i64) -> Option<ParsedReminder> {
 
 // ---------------------------------------------------------------- layout ----
 
+/// Quick-pick reminder timings offered as a time picker while adding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum When {
+    /// Short reminders.
+    OneHour,
+    TwoHours,
+    ThreeHours,
+    /// Longer / mid-range reminders.
+    Tomorrow,
+    ThisWeekend,
+    ThisWeek,
+    NextWeek,
+}
+
+impl When {
+    fn label(self) -> &'static str {
+        match self {
+            When::OneHour => "1 hour",
+            When::TwoHours => "2 hours",
+            When::ThreeHours => "3 hours",
+            When::Tomorrow => "Tomorrow",
+            When::ThisWeekend => "This weekend",
+            When::ThisWeek => "This week",
+            When::NextWeek => "Next week",
+        }
+    }
+
+    /// Short = relative hours; long-mid = calendar days.
+    fn is_short(self) -> bool {
+        matches!(self, When::OneHour | When::TwoHours | When::ThreeHours)
+    }
+
+    /// Due time (local minutes since epoch) for `now`, honoring an optional
+    /// clock time `(hour, minute)` typed by the user.
+    fn due(self, now: i64, clock: Option<(u32, u32)>) -> i64 {
+        let today = day_of(now);
+        let wd = weekday_mon0(today) as i64;
+        match self {
+            When::OneHour => now + 60,
+            When::TwoHours => now + 120,
+            When::ThreeHours => now + 180,
+            When::Tomorrow | When::ThisWeekend | When::ThisWeek | When::NextWeek => {
+                let day = match self {
+                    When::Tomorrow => today + 1,
+                    When::ThisWeekend => today + if wd >= 5 { 0 } else { 5 - wd },
+                    When::ThisWeek => today + (6 - wd),
+                    When::NextWeek => today + (7 - wd),
+                    _ => today,
+                };
+                let (h, m) = clock.unwrap_or((9, 0));
+                day * 1440 + i64::from(h) * 60 + i64::from(m)
+            }
+        }
+    }
+}
+
+/// Order shown in the picker.
+const WHEN_SHORT: [When; 3] = [When::OneHour, When::TwoHours, When::ThreeHours];
+const WHEN_LONG: [When; 4] = [When::Tomorrow, When::ThisWeekend, When::ThisWeek, When::NextWeek];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Add,
     Row(usize),
     Snooze(usize),
     Delete(usize),
+    Pick(When),
 }
 
 impl Hit {
     fn row(self) -> Option<usize> {
         match self {
-            Hit::Add => None,
+            Hit::Add | Hit::Pick(_) => None,
             Hit::Row(i) | Hit::Snooze(i) | Hit::Delete(i) => Some(i),
         }
     }
@@ -502,12 +612,42 @@ impl Hit {
 struct Layout {
     add: Rect,
     list: Rect,
+    picker: Rect,
 }
 
 fn layout(area: Rect) -> Layout {
     let (add, rest) = area.split_top(TOP_H);
     let list = Rect::new(rest.x, rest.y + GAP, rest.w, (rest.h - GAP).max(0.0));
-    Layout { add, list }
+    Layout { add, list, picker: rest }
+}
+
+/// Pill rects for the time picker inside `pick`, plus a small hint line.
+fn picker_rects(pick: Rect) -> Vec<(When, Rect)> {
+    let gap = 3.0;
+    let ph = 17.0;
+    let mut out = Vec::new();
+    // Row A: short reminders (3 pills).
+    let n_short = WHEN_SHORT.len() as f32;
+    let w_short = ((pick.w - gap * (n_short - 1.0)) / n_short).max(1.0);
+    let a_y = pick.y + GAP;
+    for (i, &when) in WHEN_SHORT.iter().enumerate() {
+        let x = pick.x + i as f32 * (w_short + gap);
+        out.push((when, Rect::new(x, a_y, w_short, ph)));
+    }
+    // Row B: long / mid reminders (4 pills).
+    let n_long = WHEN_LONG.len() as f32;
+    let w_long = ((pick.w - gap * (n_long - 1.0)) / n_long).max(1.0);
+    let b_y = a_y + ph + gap;
+    for (i, &when) in WHEN_LONG.iter().enumerate() {
+        let x = pick.x + i as f32 * (w_long + gap);
+        out.push((when, Rect::new(x, b_y, w_long, ph)));
+    }
+    out
+}
+
+/// Height of the time picker panel.
+fn picker_height() -> f32 {
+    GAP + 17.0 + GAP + 17.0 + GAP + 12.0
 }
 
 // ------------------------------------------------------------------ page ----
@@ -597,6 +737,15 @@ impl RemindersPage {
         if lay.add.contains(p) {
             return Some(Hit::Add);
         }
+        // While editing, a time picker replaces the list.
+        if self.field.is_active() {
+            for (when, r) in picker_rects(lay.picker) {
+                if r.contains(p) {
+                    return Some(Hit::Pick(when));
+                }
+            }
+            return None;
+        }
         if !lay.list.contains(p) {
             return None;
         }
@@ -628,13 +777,26 @@ impl RemindersPage {
         }
         let now = local_now_mins();
         let Some(parsed) = parse_reminder(&raw, now) else { return };
-        let was_active = self.next_upcoming(now).is_some();
-        let added = Reminder {
-            text: parsed.text,
-            due: parsed.due,
-            repeat: parsed.repeat,
-            fired: false,
+        self.push_reminder(parsed.text, parsed.due, parsed.repeat, now);
+    }
+
+    /// A time-picker pill was clicked: add a reminder for `when`, keeping any
+    /// text typed so far and any explicit clock time (e.g. "9:00") it contains.
+    fn apply_when(&mut self, when: When) {
+        let raw = self.field.finish();
+        let now = local_now_mins();
+        let (text, repeat) = match parse_reminder(&raw, now) {
+            Some(p) => (p.text, p.repeat),
+            None => ("Reminder".to_string(), Repeat::None),
         };
+        let clock = find_clock(&raw);
+        let due = when.due(now, clock);
+        self.push_reminder(text, due, repeat, now);
+    }
+
+    fn push_reminder(&mut self, text: String, due: i64, repeat: Repeat, now: i64) {
+        let was_active = self.next_upcoming(now).is_some();
+        let added = Reminder { text, due, repeat, fired: false };
         let target_due = added.due;
         let target_text = added.text.clone();
         self.reminders.push(added);
@@ -678,6 +840,10 @@ impl RemindersPage {
     fn press(&mut self, p: Point, area: Rect, host: &mut Host) -> bool {
         match self.hit(p, area) {
             Some(Hit::Add) if !self.field.is_active() => self.begin_edit(host),
+            Some(Hit::Pick(when)) => {
+                self.apply_when(when);
+                self.hover = self.hit(p, area);
+            }
             Some(Hit::Snooze(i)) => {
                 self.snooze(i);
                 self.hover = self.hit(p, area);
@@ -689,6 +855,33 @@ impl RemindersPage {
             _ => return false,
         }
         true
+    }
+
+    /// Compact time picker shown under the add field while editing.
+    fn draw_picker(&self, ctx: &mut DrawCtx, pick: Rect) {
+        ctx.push_clip(pick);
+        let pill_style = |color| TextStyle::new(10.5, Weight::Medium, color).align(Align::Center);
+        for (when, r) in picker_rects(pick) {
+            let hovered = self.hover == Some(Hit::Pick(when));
+            ctx.fill_rect(r, 6.0, if hovered { theme::CARD_HOVER } else { theme::CARD });
+            if hovered {
+                ctx.stroke_rect(r, 6.0, theme::ACCENT, 1.0, false);
+            }
+            let color = if hovered { theme::ACCENT } else { theme::TEXT_DIM };
+            // Short reminders accented differently from long / mid ones.
+            let color = if when.is_short() && !hovered { theme::TEXT } else { color };
+            ctx.text(when.label(), r, pill_style(color));
+        }
+        // Hint: explicit typed times also work.
+        let hint_y = pick.y + picker_height() - 12.0;
+        if pick.bottom() - hint_y >= 10.0 {
+            ctx.text(
+                "or type: 1 hour \u{00B7} 2 hours \u{00B7} 3 hours \u{00B7} 1 hour after \u{00B7} 09:00 \u{00B7} tomorrow 9:00",
+                Rect::new(pick.x, hint_y, pick.w, 12.0),
+                TextStyle::new(9.0, Weight::Regular, theme::TEXT_FAINT),
+            );
+        }
+        ctx.pop_clip();
     }
 }
 
@@ -727,6 +920,7 @@ impl Page for RemindersPage {
                     title: "Reminder".into(),
                     body: r.text.clone(),
                     seconds: PEEK_SECONDS,
+                    action: None,
                 });
                 if r.repeat == Repeat::None {
                     r.fired = true;
@@ -777,6 +971,12 @@ impl Page for RemindersPage {
                 field,
                 TextStyle::new(12.0, Weight::Medium, theme::TEXT_DIM),
             );
+        }
+
+        // Time picker replaces the list while adding.
+        if editing {
+            self.draw_picker(ctx, lay.picker);
+            return;
         }
 
         // Empty state.
@@ -1112,6 +1312,90 @@ mod tests {
         assert_eq!(next_occurrence(fri, Repeat::Weekdays, fri), from_parts(2026, 11, 23, 9, 0));
         assert_eq!(from_days(to_days(2026, 11, 28)), (2026, 11, 28));
         assert_eq!(format_due(from_parts(2026, 11, 23, 9, 0), fixed_now()), "Mon 09:00");
+    }
+
+    #[test]
+    fn hour_relative_with_after_and_later() {
+        let now = fixed_now();
+        assert_eq!(
+            parse_reminder("call in 1 hour after", now),
+            Some(ParsedReminder { text: "call".into(), due: now + 60, repeat: Repeat::None })
+        );
+        assert_eq!(
+            parse_reminder("call 1 hour after", now),
+            Some(ParsedReminder { text: "call".into(), due: now + 60, repeat: Repeat::None })
+        );
+        assert_eq!(
+            parse_reminder("call after 2 hours", now),
+            Some(ParsedReminder { text: "call".into(), due: now + 120, repeat: Repeat::None })
+        );
+        assert_eq!(
+            parse_reminder("call 3 hours", now),
+            Some(ParsedReminder { text: "call".into(), due: now + 180, repeat: Repeat::None })
+        );
+        assert_eq!(
+            parse_reminder("call 3 hour", now),
+            Some(ParsedReminder { text: "call".into(), due: now + 180, repeat: Repeat::None })
+        );
+        assert_eq!(
+            parse_reminder("call 1 hour later", now),
+            Some(ParsedReminder { text: "call".into(), due: now + 60, repeat: Repeat::None })
+        );
+    }
+
+    #[test]
+    fn named_days_weekend_week_next_week() {
+        // fixed_now = Wednesday 2026-11-18 10:00.
+        let now = fixed_now();
+        let at9 = |y, m, d| from_parts(y, m, d, 9, 0);
+        // This weekend -> upcoming Saturday 2026-11-21 09:00.
+        assert_eq!(
+            parse_reminder("party this weekend", now),
+            Some(ParsedReminder { text: "party".into(), due: at9(2026, 11, 21), repeat: Repeat::None })
+        );
+        // This week -> Sunday 2026-11-22 09:00.
+        assert_eq!(
+            parse_reminder("party this week", now),
+            Some(ParsedReminder { text: "party".into(), due: at9(2026, 11, 22), repeat: Repeat::None })
+        );
+        // Next week -> Monday 2026-11-23 09:00.
+        assert_eq!(
+            parse_reminder("party next week", now),
+            Some(ParsedReminder { text: "party".into(), due: at9(2026, 11, 23), repeat: Repeat::None })
+        );
+        // Explicit clock time combines with a named day.
+        assert_eq!(
+            parse_reminder("party this weekend at 18:00", now),
+            Some(ParsedReminder { text: "party".into(), due: from_parts(2026, 11, 21, 18, 0), repeat: Repeat::None })
+        );
+        assert_eq!(
+            parse_reminder("party next week 14:30", now),
+            Some(ParsedReminder { text: "party".into(), due: from_parts(2026, 11, 23, 14, 30), repeat: Repeat::None })
+        );
+    }
+
+    #[test]
+    fn when_picker_due_times() {
+        // Wednesday 2026-11-18 10:00.
+        let now = fixed_now();
+        assert_eq!(When::OneHour.due(now, None), now + 60);
+        assert_eq!(When::TwoHours.due(now, None), now + 120);
+        assert_eq!(When::ThreeHours.due(now, None), now + 180);
+        assert_eq!(When::Tomorrow.due(now, None), from_parts(2026, 11, 19, 9, 0));
+        assert_eq!(When::ThisWeekend.due(now, None), from_parts(2026, 11, 21, 9, 0));
+        assert_eq!(When::ThisWeek.due(now, None), from_parts(2026, 11, 22, 9, 0));
+        assert_eq!(When::NextWeek.due(now, None), from_parts(2026, 11, 23, 9, 0));
+        // A typed clock time is honored for the calendar presets.
+        assert_eq!(When::Tomorrow.due(now, Some((14, 30))), from_parts(2026, 11, 19, 14, 30));
+        assert_eq!(When::NextWeek.due(now, Some((8, 15))), from_parts(2026, 11, 23, 8, 15));
+    }
+
+    #[test]
+    fn find_clock_scans_tokens() {
+        assert_eq!(find_clock("pay bill at 9:00"), Some((9, 0)));
+        assert_eq!(find_clock("meeting 14:30 tomorrow"), Some((14, 30)));
+        assert_eq!(find_clock("1 hour after"), None);
+        assert_eq!(find_clock("call mom"), None);
     }
 
     #[test]

@@ -55,7 +55,7 @@ Native Rust · ~700 KB · 0 FPS when idle</p>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/focus.png" width="40" alt="Focus timer"><br>
       <b>Focus timer</b><br>
-      Pomodoro timer (25 / 5 / 15 min) with a live countdown in the collapsed notch.
+      Pomodoro timer (25 / 5 / 15 min) plus a plain countdown timer you set in minutes, both with a live countdown in the collapsed notch.
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/weather.png" width="40" alt="Weather"><br>
@@ -67,12 +67,12 @@ Native Rust · ~700 KB · 0 FPS when idle</p>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/system.png" width="40" alt="System monitor"><br>
       <b>System monitor</b><br>
-      Live CPU and RAM usage rings with a 60-second CPU sparkline.
+      Live CPU and RAM usage rings, a 60-second CPU sparkline, CPU model/generation/cores/clock, GPU, disk usage and uptime.
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/football.png" width="40" alt="Football"><br>
       <b>Football</b> <sub>new · next release</sub><br>
-      Follow one team (Beşiktaş by default): crests, next match and last result; during a live match the score stays in the notch and goals, kick-off and full time pop up. Data: ESPN.
+      Follow one team (Manchester City by default): crests, the current closest match with date and time, two tabs — Next 5 upcoming fixtures and Last 5 results — across the Premier League, Champions League, Carabao Cup and FA Cup; during a live match the score stays in the notch and goals, kick-off and full time pop up. Data: ESPN.
     </td>
   </tr>
   <tr>
@@ -112,13 +112,15 @@ Native Rust · ~700 KB · 0 FPS when idle</p>
 Every page can be turned on or off individually in **Settings**; disabled pages never start in the background.
 
 - **Overview:** Colorful cards side by side for Media, System, Calendar, Claude usage, Football, Weather, Focus timer, Todo, and Reminders. Choose up to four cards and reorder them with the pencil button; Media and Focus cards include play/pause controls.
-- **Background styles:** Choose Solid, Translucent, or Glass on first launch; change it later with the Overview palette button, in Settings, or from the tray menu.
+- **Background styles & notch size:** Choose Solid, Translucent, or Glass and a Small, Medium, or Large notch on first launch; change either later with the Overview palette button, in Settings, or from the tray menu.
 - **Reminders:** Create reminders with natural language in English or Turkish, such as `in 10m`, `tomorrow 9:00`, `daily`, `10dk`, or `her gün`.
 - **Clipboard history:** Browse the last 30 copied texts and click one to copy it again; password manager content is never recorded.
 - **Game downloads:** Track Steam downloads and updates, including progress, speed, and time left.
 - **Camera & mic:** See which apps are using your camera or microphone.
 - **Weather:** 3D icons, severe weather alerts, condition-tinted colors, and animated summaries for rain, snow, and thunder.
 - **More controls:** Hide the notch from screen sharing by default, choose its monitor, show an optional desktop clock, switch pages with Ctrl+Tab, use Ctrl+V/Ctrl+C in text fields, and receive update notifications.
+- **Quick controls:** On pages without a scrolling list (Overview, System, Focus, Weather, Football, Claude, OpenCode), scroll down or swipe down over the notch to open the Controls panel with Wi-Fi, Bluetooth, brightness and volume. Scroll up again to close it and return to the page you were on.
+- **Page dock:** The page icons at the bottom sit in a translucent dock that magnifies the icon under the cursor; the current page keeps a small dot underneath.
 
 ### Screenshots
 
@@ -145,9 +147,9 @@ Download `Ada-Setup-x.y.z.exe` from the [Releases](https://github.com/Yemresalca
 ## Usage
 
 - **Expand / collapse:** Hover your cursor over the notch at the top-center of the screen to open the Overview; move away to collapse it.
-- **Overview cards:** Click the pencil button to edit cards and the palette button to change the background.
-- **Switch pages:** Use the mouse wheel, click the left/right arrows or page dots, or press Ctrl+Tab / Ctrl+Shift+Tab while hovering over the notch.
-- **Tray menu:** Right-click the Ada icon in the system tray to toggle *Start with Windows*, choose *Notch monitor* and *Background*, access other options, or exit. When an update is available, the menu includes *Download Ada x.y.z*.
+- **Overview cards:** Click the pencil button to edit cards and the palette button to change the background or the notch size.
+- **Switch pages:** Use the mouse wheel, click the left/right arrows or the page icons along the bottom, or press Ctrl+Tab / Ctrl+Shift+Tab while hovering over the notch.
+- **Tray menu:** Right-click the Ada icon in the system tray to toggle *Start with Windows*, choose *Notch monitor*, *Background* and *Notch size*, access other options, or exit. When an update is available, the menu includes *Download Ada x.y.z*.
 - **Toggle features:** Open the **Settings** page (always the last page) to turn individual pages on or off. Disabled pages are not started in the background.
 - **Data location:** Settings, todos, and calendar entries are stored as plain text in `%APPDATA%\Ada` (caches and shelf files live in `%LOCALAPPDATA%\Ada`).
 
@@ -164,11 +166,12 @@ Settings live in `%APPDATA%\Ada\settings.txt` (plain text, one `key=value` per l
 | `feature_order` | Comma-separated page IDs controlling page order (set by the separate **Settings** window; unknown ids skipped, missing ids appended) |
 | `size_<id>` | Per-feature size multiplier `0.6`-`1.8` (default `1.0`) for a page; currently scales its Overview card width (set by the separate **Settings** window) |
 | `background` | `solid`, `translucent`, or `glass` (expanded notch background) |
+| `notch_size` | `small` (default), `medium`, or `large` — scales the whole notch, its panels and the page icons |
 | `nocapture` | `0` shows the notch in screen shares/recordings (default hidden) |
 | `desktopclock` | `1` shows the desktop clock |
 | `monitor` | Device name of the monitor that shows the notch (e.g. `\\.\DISPLAY2`; set from the tray menu) |
 | `updates` | `0` turns off update checks |
-| `football_team` | ESPN team ID (default `1895` = Beşiktaş) |
+| `football_team` | ESPN team ID (default `382` = Manchester City) |
 | `football_keep_open` | `0` = don't keep the notch open during a live match |
 | `claude_usage_file` | Path to the Claude usage JSON file |
 | `opencode_url` | Base URL of a running OpenCode server (e.g. `http://127.0.0.1:4096`); skips auto-discovery. `ADA_OPENCODE_URL` env also works |
@@ -197,7 +200,7 @@ Everything stays local in `%APPDATA%\Ada` (and `%LOCALAPPDATA%\Ada` for caches a
 
 - **Weather** — MET Norway forecast data, location by IP
 - **Media & lyrics** — Synced lyrics from [LRCLIB](https://lrclib.net)
-- **Football** — Match schedules, live scores, and crests from ESPN
+- **Football** — Match schedules, live scores, crests, Next 5 / Last 5 tabs (Manchester City by default) from ESPN
 - **Update check** — Queries the GitHub API for the latest release at startup and every 6 hours; turn it off in Settings > Check for updates.
 - **Clipboard history** — Stored only locally in `%APPDATA%\Ada\clipboard.txt`; content marked private by password managers is never recorded.
 - **OpenCode usage** — When enabled, talks only to a local OpenCode server on `127.0.0.1`, reading its `service.json` password from `%USERPROFILE%\.config\opencode`; no telemetry. Requests are sent only to loopback; nothing is stored on disk.
@@ -271,10 +274,10 @@ Her sayfa **Settings** (Ayarlar) sayfasından ayrı ayrı açılıp kapatılabil
 - **Dosya rafı (File shelf)** — Dosya veya bağlantıları çentiğe sürükleyip bırakın, daha sonra dışarı sürükleyin ya da tıklayarak açın.
 - **Yapılacaklar (Todo)** — Ekranın tepesinde hızlı görev listesi.
 - **Takvim (Calendar)** — Yerel takvim görünümü ve etkinlik takibi.
-- **Odaklanma sayacı (Focus timer)** — Kapalı çentikte geri sayım gösteren Pomodoro sayacı (25 / 5 / 15 dk).
+- **Odaklanma sayacı (Focus timer)** — Kapalı çentikte geri sayım gösteren Pomodoro sayacı (25 / 5 / 15 dk) ve dakika olarak ayarlanan düz bir geri sayım sayacı.
 - **Hava durumu (Weather)** — IP tabanlı konum ve MET Norway verileriyle anlık hava durumu ve saatlik tahmin.
-- **Sistem izleyici (System monitor)** — Canlı CPU ve RAM kullanım halkaları ile 60 saniyelik CPU grafiği (sparkline).
-- **Futbol (Football)** — Tek bir takımı takip edin (varsayılan Beşiktaş): takım armaları, sıradaki maç ve son sonuç; canlı maç sırasında skor çentikte kalır ve gol, başlama vuruşu ile maç sonu bildirim olarak açılır. Veri: ESPN.
+- **Sistem izleyici (System monitor)** — Canlı CPU ve RAM kullanım halkaları, 60 saniyelik CPU grafiği (sparkline), CPU modeli/nesli/çekirdek ve saat hızı, GPU, disk doluluğu ve çalışma süresi.
+- **Futbol (Football)** — Tek bir takımı takip edin (varsayılan Manchester City): takım armaları, tarih ve saatiyle en yakın maç, Sonraki 5 | Son 5 sekmeleri (Premier League, Champions League, Carabao Cup, FA Cup); canlı maç sırasında skor çentikte kalır ve gol, başlama vuruşu ile maç sonu bildirim olarak açılır. Veri: ESPN.
 - **Claude kullanımı (Claude usage)** — Claude Code için 5 saatlik ve haftalık kullanım limitlerini halkalar halinde gösterir (yerel bir JSON dosyasını okur; bkz. [Claude Kullanımı](#claude-kullanımı)).
 - **Bildirimler (Notifications)** — Windows bildirimlerini kısa animasyonlu "peek" önizlemeleri olarak yansıtır.
 - **Ayarlar (Settings)** — Sayfaları ve çentik davranışını istediğiniz zaman açıp kapatın.
@@ -286,7 +289,8 @@ Ek olarak:
 - **Sistem tepsisi menüsü** — *Windows ile başlat (Start with Windows)*, maskot, minimal mod ve *Çıkış (Exit)* seçeneklerine hızlı erişim sağlar.
 
 - **Overview:** Media, System, Calendar, Claude usage, Football, Weather, Focus timer, Todo ve Reminders kartlarını yan yana gösterir. Kalem düğmesiyle en fazla dört kart seçip sıralayabilirsin; Media ve Focus kartlarında oynat/duraklat kontrolleri bulunur.
-- **Arka plan stilleri:** İlk açılışta Solid, Translucent veya Glass seç; daha sonra Overview palet düğmesinden, Settings'ten ya da tepsi menüsünden değiştir.
+- **Arka plan stilleri ve çentik boyutu:** İlk açılışta Solid, Translucent veya Glass ile Small, Medium ya da Large çentik boyutunu seç; ikisini de daha sonra Overview palet düğmesinden, Settings'ten ya da tepsi menüsünden değiştir.
+- **Hızlı kontroller:** Kaydırılan listesi olmayan sayfalarda (Overview, System, Focus, Weather, Football, Claude, OpenCode) çentiğin üzerinde aşağı kaydırın veya iki parmakla aşağı sürükleyin; Wi-Fi, Bluetooth, parlaklık ve ses içeren Controls paneli açılır. Tekrar yukarı kaydırınca panel kapanır ve geldiğiniz sayfaya dönersiniz.
 - **Hatırlatıcılar:** `in 10m`, `tomorrow 9:00`, `daily`, `10dk`, `yarın 9:00` veya `her gün` gibi doğal ifadelerle hatırlatıcı oluştur.
 - **Pano geçmişi:** Kopyalanan son 30 metni görüntüle ve yeniden kopyalamak için tıkla; parola yöneticilerinin içeriği kaydedilmez.
 - **Oyun indirmeleri:** Steam indirme ve güncellemelerinin ilerlemesini, hızını ve kalan süresini takip et.
@@ -314,9 +318,9 @@ Ek olarak:
 ### Kullanım
 
 - **Açma / kapatma:** Overview sayfasını açmak için fareyi ekranın üst-ortasındaki çentiğin üzerine getirin; uzaklaştırdığınızda kapanır.
-- **Overview kartları:** Kartları düzenlemek için kalem, arka planı değiştirmek için palet düğmesine tıklayın.
-- **Sayfa değiştirme:** Fare tekerleğini kullanın, sol/sağ oklara veya sayfa noktalarına tıklayın ya da çentiğin üzerindeyken Ctrl+Tab / Ctrl+Shift+Tab tuşlarına basın.
-- **Tepsi menüsü:** Sistem tepsisindeki Ada simgesine sağ tıklayarak *Notch monitor* ve *Background* seçeneklerini, diğer ayarları veya çıkışı açın. Güncelleme varsa menüde *Download Ada x.y.z* görünür.
+- **Overview kartları:** Kartları düzenlemek için kalem, arka planı veya çentik boyutunu değiştirmek için palet düğmesine tıklayın.
+- **Sayfa değiştirme:** Fare tekerleğini kullanın, sol/sağ oklara veya alttaki sayfa simgelerine tıklayın ya da çentiğin üzerindeyken Ctrl+Tab / Ctrl+Shift+Tab tuşlarına basın.
+- **Tepsi menüsü:** Sistem tepsisindeki Ada simgesine sağ tıklayarak *Notch monitor*, *Background* ve *Notch size* seçeneklerini, diğer ayarları veya çıkışı açın. Güncelleme varsa menüde *Download Ada x.y.z* görünür.
 - **Özellikleri açıp kapatma:** Her zaman en sonda yer alan **Settings** sayfasından istediğiniz sayfayı etkinleştirin veya devre dışı bırakın.
 - **Veri dizini:** Ayarlar ve kullanıcı verileri `%APPDATA%\Ada` altında (önbellek ve dosya rafı öğeleri `%LOCALAPPDATA%\Ada` altında) saklanır.
 
@@ -331,11 +335,12 @@ Ayarlar `%APPDATA%\Ada\settings.txt` dosyasında düz metin olarak saklanır (he
 | `minimal` | `1` minimal çentik modunu açar |
 | `overview_cards` | Overview'de gösterilen sayfa kimlikleri, virgülle ayrılmış ve sıralı (en fazla 4; varsayılan `media,system,calendar,claude`) |
 | `background` | `solid`, `translucent` veya `glass` (genişletilmiş çentik arka planı) |
+| `notch_size` | `small` (varsayılan), `medium` veya `large` — tüm çentiği, panelleri ve sayfa simgelerini ölçekler |
 | `nocapture` | `0` çentiği ekran paylaşımı/kayıtlarında gösterir (varsayılan gizli) |
 | `desktopclock` | `1` masaüstü saatini gösterir |
 | `monitor` | Çentiğin gösterileceği monitörün cihaz adı (örn. `\\.\DISPLAY2`; tepsi menüsünden ayarlanır) |
 | `updates` | `0` güncelleme denetimlerini kapatır |
-| `football_team` | ESPN takım kimliği (varsayılan `1895` = Beşiktaş) |
+| `football_team` | ESPN takım kimliği (varsayılan `382` = Manchester City) |
 | `football_keep_open` | `0` = canlı maç sırasında çentiği açık tutma |
 | `claude_usage_file` | Claude kullanım JSON dosyasının yolu |
 

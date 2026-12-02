@@ -3,9 +3,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::f32::consts::TAU;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -17,6 +18,10 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -25,19 +30,33 @@ use crate::droptarget::{self, DropData, DropHandler};
 use crate::mascot::Mascot;
 use crate::notch_theme as theme;
 use crate::update;
-use ada_core::anim::Spring;
+use ada_core::anim::{ease_out, ease_out_back, smoothstep, Spring};
 use ada_core::gfx::{Align, Color, DrawCtx, Gfx, Point, Rect, TextStyle, Weight};
 use ada_core::pages::{self, Host, Mouse, Page};
 use ada_core::store;
-use ada_core::worker::{self, Peek, ShellCmd, Waker, WM_APP_CMD, WM_APP_WAKE};
+use ada_core::worker::{self, Peek, PeekAction, ShellCmd, Waker, WM_APP_CMD, WM_APP_WAKE};
 
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Sent to top-level windows when the AC adapter is connected or disconnected.
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const TIMER_ANIM: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_COLLAPSE: usize = 3;
 const TIMER_MASCOT: usize = 4;
 const TIMER_PEEK: usize = 5;
+/// How long the charger plug-in celebration stays on screen (ms).
+const CHARGE_MS: u32 = 2700;
+/// Two-finger trackpad swipe: horizontal wheel notches that make one page step.
+const SWIPE_STEP: f32 = 0.6;
+/// Sign of `WM_MOUSEHWHEEL` that means "next page"; flip if swipes go the wrong way.
+const SWIPE_NEXT_SIGN: f32 = 1.0;
+/// A fast swipe sends a burst of notches: only one page step per gesture.
+const SWIPE_COOLDOWN: Duration = Duration::from_millis(320);
+/// A pause longer than this starts a new gesture.
+const SWIPE_RESET: Duration = Duration::from_millis(500);
+/// Downward wheel notches (one = 1.0) that open the Controls panel.
+const WHEEL_OPEN_STEP: f32 = 0.9;
 const MENU_STARTUP: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_MASCOT: usize = 3;
@@ -45,6 +64,8 @@ const MENU_MINIMAL: usize = 4;
 const MENU_MONITOR_FIRST: usize = 5;
 /// Tray "Background" submenu ids: MENU_BG_FIRST + index into `BACKGROUNDS`.
 const MENU_BG_FIRST: usize = 40;
+/// Tray "Notch size" submenu ids: MENU_SIZE_FIRST + index into `SIZE_OPTIONS`.
+const MENU_SIZE_FIRST: usize = 60;
 const MENU_UPDATE: usize = 4_000;
 const MENU_SETTINGS: usize = 4_001;
 /// Expanded notch background styles: (stored value, label, panel opacity).
@@ -53,8 +74,16 @@ const BACKGROUNDS: &[(&str, &str, f32)] = &[("solid", "Solid", 1.0), ("transluce
 const BG_OPTIONS: &[(&str, &str)] = &[("solid", "Solid"), ("translucent", "Translucent"), ("glass", "Glass")];
 const BG_KEY: &str = "background";
 const BG_DEFAULT: &str = "translucent";
-const ADA_CHOICES: &[pages::Choice] =
-    &[pages::Choice { label: "Background", key: BG_KEY, options: BG_OPTIONS, default: BG_DEFAULT }];
+/// Notch size profiles: stored value, label shown, and the scale applied to
+/// every panel dimension. `small` is the original Ada size.
+const SIZE_OPTIONS: &[(&str, &str)] = &[("small", "Small"), ("medium", "Medium"), ("large", "Large")];
+const SIZE_SCALES: &[f32] = &[1.0, 1.15, 1.3];
+const SIZE_KEY: &str = "notch_size";
+const SIZE_DEFAULT: &str = "small";
+const ADA_CHOICES: &[pages::Choice] = &[
+    pages::Choice { label: "Background", key: BG_KEY, options: BG_OPTIONS, default: BG_DEFAULT },
+    pages::Choice { label: "Notch size", key: SIZE_KEY, options: SIZE_OPTIONS, default: SIZE_DEFAULT },
+];
 const SETTINGS_FILE: &str = "settings.txt";
 /// Ctrl+Tab / Ctrl+Shift+Tab page switching, registered only while the cursor is on the notch.
 const HOTKEY_NEXT: i32 = 1;
@@ -89,6 +118,18 @@ const CHIP_H: f32 = 26.0;
 const CHIP_GAP: f32 = 6.0;
 /// Width of the "move left" zone at a selected chip's right end.
 const CHIP_MOVE_W: f32 = 22.0;
+/// Look-picker layout, relative to its vertically centered group.
+const PICKER_GROUP_H: f32 = 156.0;
+const PICKER_LABEL_H: f32 = 12.0;
+const PICKER_BG_LABEL_Y: f32 = 36.0;
+const PICKER_TILE_W: f32 = 140.0;
+const PICKER_TILE_H: f32 = 46.0;
+const PICKER_TILE_Y: f32 = 52.0;
+const PICKER_SIZE_LABEL_Y: f32 = 106.0;
+const PICKER_PILL_W: f32 = 110.0;
+const PICKER_PILL_H: f32 = 34.0;
+const PICKER_PILL_Y: f32 = 122.0;
+const PICKER_GAP: f32 = 12.0;
 /// Card content inset from the card edge.
 const CARD_PAD_X: f32 = 10.0;
 const CARD_PAD_Y: f32 = 6.0;
@@ -108,12 +149,20 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Battery {
     percent: Option<u8>,
     plugged: bool,
 }
 
 fn read_battery() -> Battery {
+    // Development aid: `ADA_TEST_BATTERY=64` pretends the machine is charging
+    // at 64% (to preview the battery UI on a desktop).
+    if let Ok(value) = std::env::var("ADA_TEST_BATTERY") {
+        if let Ok(percent) = value.trim().parse::<u8>() {
+            return Battery { percent: Some(percent.min(100)), plugged: true };
+        }
+    }
     let mut s = SYSTEM_POWER_STATUS::default();
     unsafe {
         let _ = GetSystemPowerStatus(&mut s);
@@ -123,6 +172,34 @@ fn read_battery() -> Battery {
         percent: (has_battery && s.BatteryLifePercent <= 100).then_some(s.BatteryLifePercent),
         plugged: s.ACLineStatus == 1,
     }
+}
+
+fn battery_fraction(battery: &Battery) -> f32 {
+    battery.percent.map_or(0.0, |p| p as f32 / 100.0)
+}
+
+/// Fill color of the Apple-style battery glyph.
+fn battery_color(battery: &Battery) -> Color {
+    if battery.plugged {
+        theme::CHARGE_GREEN
+    } else {
+        match battery.percent {
+            Some(p) if p <= 15 => theme::DANGER,
+            Some(p) if p <= 30 => theme::WARN,
+            _ => theme::TEXT,
+        }
+    }
+}
+
+/// The charger plug-in celebration: the notch grows partway and the battery
+/// fills up inside a burst of rings and sparks.
+#[derive(Clone, Copy)]
+struct ChargeBurst {
+    started: Instant,
+    /// Fill levels (0..1) the hero battery sweeps between.
+    from: f32,
+    to: f32,
+    percent: u8,
 }
 
 struct Monitor {
@@ -220,6 +297,14 @@ struct App {
     page_ids: Vec<&'static str>,
     current: usize,
     battery: Battery,
+    /// Smoothly follows the battery level so the glyph's fill glides.
+    battery_fill: Spring,
+    /// Charger celebration currently on screen.
+    charge: Option<ChargeBurst>,
+    /// Last celebration, kept for drawing while it fades out.
+    charge_display: Option<ChargeBurst>,
+    /// 0..1 fade of the celebration; the collapsed content crossfades with it.
+    charge_t: Spring,
     minute: u16,
     mascot: Mascot,
     mascot_enabled: bool,
@@ -242,8 +327,18 @@ struct App {
     pinned: bool,
     /// Page index of the Overview card under the cursor.
     card_hover: Option<usize>,
-    /// Wheel notches accumulated on the Overview (trackpads send fractions).
-    wheel_acc: f32,
+        /// Horizontal wheel notches accumulated for the current swipe gesture.
+    swipe_acc: f32,
+    /// When the last swipe step happened (for the cooldown and reset).
+    swipe_at: Option<Instant>,
+    /// Downward wheel notches accumulated for the "open Controls" gesture.
+    wheel_down: f32,
+    /// Upward wheel notches accumulated for closing Controls again.
+    wheel_up: f32,
+    /// When the last wheel notch arrived.
+    wheel_at: Option<Instant>,
+    /// Page to restore when the upward gesture closes Controls again.
+    controls_return: Option<usize>,
     /// True while the Ctrl+Tab hotkeys are registered.
     hotkeys: bool,
     desktop_clock: Option<DesktopClock>,
@@ -254,6 +349,12 @@ struct App {
     background_chosen: bool,
     /// Style tile under the cursor in the picker (previewed live).
     background_preview: Option<usize>,
+    /// Index into `SIZE_OPTIONS` of the chosen notch size.
+    size: usize,
+    /// Size pill under the cursor in the picker.
+    size_hover: Option<usize>,
+    /// Pixel size of the current composition window (for DPI/size changes).
+    win_px: (i32, i32),
     /// True while the picker was reopened from the Overview's style button.
     picker_open: bool,
     /// Page ids of the Overview cards in order (`None` = `DEFAULT_CARDS`).
@@ -264,6 +365,8 @@ struct App {
     card_editing: bool,
     /// Editor chip under the cursor: (page index, cursor on its "move left" zone).
     chip_hover: Option<(usize, bool)>,
+    /// Quick-settings control panel (overlay on the Overview).
+    controls: crate::controls::Controls,
 }
 
 /// The Overview page itself has no content: the shell draws the other pages' cards.
@@ -283,31 +386,55 @@ thread_local! {
 }
 
 impl App {
+    /// Scale of the current notch size profile (1.0 = the original Ada size).
+    fn size_scale(&self) -> f32 {
+        SIZE_SCALES.get(self.size).copied().unwrap_or(1.0)
+    }
+
+    /// Width of the composition window; it follows the notch size so the
+    /// transparent window never grows more than it has to.
+    fn window_w(&self) -> f32 {
+        theme::WINDOW_W * self.size_scale()
+    }
+
+    /// Collapsed notch size for the current settings (minimal or normal).
+    fn collapsed(&self) -> (f32, f32) {
+        let k = self.size_scale();
+        if self.minimal {
+            (theme::MINIMAL_W * k, theme::MINIMAL_H * k)
+        } else {
+            (theme::COLLAPSED_W * k, theme::COLLAPSED_H * k)
+        }
+    }
+
     /// Panel rectangle in window DIPs for the current expansion.
     fn panel(&self) -> Rect {
         let (w, h) = (self.width.value.max(1.0), self.height.value.max(1.0));
-        Rect::new((theme::WINDOW_W - w) / 2.0, 0.0, w, h)
+        Rect::new((self.window_w() - w) / 2.0, 0.0, w, h)
     }
 
-    /// Height-based expansion (0 collapsed .. 1 expanded) used for the corner radii.
+    /// Height-based expansion (0 collapsed .. 1 expanded) used for the corner
+    /// radii. The size setting scales both ends.
     fn height_t(&self) -> f32 {
-        ((self.height.value - theme::COLLAPSED_H) / (theme::EXPANDED_H - theme::COLLAPSED_H)).max(0.0)
+        let k = self.size_scale();
+        let collapsed = theme::COLLAPSED_H * k;
+        let expanded = theme::EXPANDED_H * k;
+        ((self.height.value - collapsed) / (expanded - collapsed)).clamp(0.0, 1.0)
     }
 
     /// Picks the notch size for the current state and animates toward it.
     fn update_targets(&mut self) {
+        let k = self.size_scale();
         let (w, h) = if self.expand.target > 0.5 {
-            (self.expanded_w(), theme::EXPANDED_H)
+            (self.expanded_w(), self.expanded_h())
+        } else if self.charge.is_some() {
+            (theme::CHARGE_W, theme::CHARGE_H)
         } else if self.peek.is_some() {
             (theme::PEEK_W, theme::PEEK_H)
         } else {
-            let (bw, bh) = if self.minimal {
-                (theme::MINIMAL_W, theme::MINIMAL_H)
-            } else {
-                (theme::COLLAPSED_W, theme::COLLAPSED_H)
-            };
+            let (bw, bh) = self.collapsed();
             match self.activity.and_then(|i| self.pages.get(i)).and_then(|p| p.activity()) {
-                Some(a) => (a.width.max(bw), theme::COLLAPSED_H),
+                Some(a) => (a.width.max(bw), theme::COLLAPSED_H * k),
                 None => (bw, bh),
             }
         };
@@ -369,7 +496,9 @@ impl App {
     }
 
     fn show_next_peek(&mut self) {
-        if self.peek.is_some() || self.expand.target > 0.5 {
+        // While the cursor is on the notch the user is using it: queued peeks
+        // wait until they leave instead of holding the notch collapsed.
+        if self.peek.is_some() || self.expand.target > 0.5 || self.charge.is_some() || self.hovering {
             return;
         }
         if let Some(p) = self.peeks.pop_front() {
@@ -389,7 +518,40 @@ impl App {
         }
         self.peek = None;
         self.update_targets();
+        // Hovering a peek no longer opens the notch (so the peek stays
+        // clickable); once it is gone with the cursor still there, open up.
+        if self.hovering && self.cursor_inside() {
+            self.set_expanded(true);
+        }
         self.show_next_peek();
+    }
+
+    /// True while a peek fills the collapsed notch.
+    fn peek_visible(&self) -> bool {
+        self.peek.is_some() && self.expand.target < 0.5
+    }
+
+    /// A click on a peek: opens the app behind it (a notification), or the
+    /// notch itself for peeks that have nothing to open.
+    fn on_peek_click(&mut self, pt: Point) -> bool {
+        if !self.peek_visible() || !self.panel().contains(pt) {
+            return false;
+        }
+        let action = self.peek.as_ref().and_then(|p| p.action.clone());
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_PEEK);
+        }
+        self.peek = None;
+        self.update_targets();
+        self.show_next_peek();
+        self.start_animation();
+        match action {
+            // A failed open still opens the notch, so the click is never silent.
+            Some(PeekAction::OpenApp(app_id)) if !ada_core::pages::notifications::open_app(&app_id) => self.set_expanded(true),
+            Some(PeekAction::OpenApp(_)) => {}
+            None => self.set_expanded(true),
+        }
+        true
     }
 
     fn on_commands(&mut self) {
@@ -418,6 +580,13 @@ impl App {
             .unwrap_or(0);
         self.background_preview = None;
         self.picker_open = false;
+        self.size_hover = None;
+        let old_size = self.size;
+        self.size = settings
+            .get(SIZE_KEY)
+            .and_then(|v| SIZE_OPTIONS.iter().position(|(key, _)| key == v))
+            .unwrap_or_else(|| SIZE_OPTIONS.iter().position(|(key, _)| *key == SIZE_DEFAULT).unwrap_or(0));
+        let size_changed = self.size != old_size;
         self.overview_cards = settings
             .get(CARDS_KEY)
             .map(|v| v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
@@ -470,7 +639,9 @@ impl App {
                 .and_then(|id| self.page_ids.iter().position(|x| *x == id))
                 .unwrap_or(0)
                 .min(self.pages.len() - 1);
-            self.keyboard = false;
+            // Keep keyboard capture while a text field is still active on the
+            // current page; rebuilding pages must not silently kill typing.
+            self.keyboard = self.pages.get(self.current).is_some_and(|p| p.editing());
         }
         self.refresh_activity();
         self.update_targets();
@@ -482,7 +653,7 @@ impl App {
         if first_load {
             return;
         }
-        if monitor_changed {
+        if monitor_changed || size_changed {
             self.place_window();
         } else if !self.animating {
             self.redraw();
@@ -494,6 +665,9 @@ impl App {
             settings.insert(key.to_string(), value.to_string());
         }).is_ok() {
             self.reload_settings();
+            // A changed notch size (or the picker closing) moves both the
+            // panel and the window, so let the springs catch up.
+            self.start_animation();
         }
     }
 
@@ -501,13 +675,121 @@ impl App {
         self.page_ids.get(self.current) == Some(&OVERVIEW_ID)
     }
 
-    /// Expanded panel width for the current page (the Overview is wider).
+    /// Expanded panel width for the current page (the Overview and the
+    /// Controls panel are wider).
     fn expanded_w(&self) -> f32 {
-        if self.on_overview() {
-            theme::OVERVIEW_W
+        let base = if self.on_overview() {
+            if self.controls.is_open() {
+                theme::CONTROL_W
+            } else {
+                theme::OVERVIEW_W
+            }
+        } else if self.page_ids.get(self.current).copied() == Some("system") {
+            // The system dashboard keeps three columns: gauges, sparkline, specs.
+            theme::SYSTEM_W
+        } else if self.page_ids.get(self.current).copied() == Some("football") {
+            // Hero match + five-row Next 5 / Last 5 lists need the room.
+            theme::FOOTBALL_W
         } else {
             theme::EXPANDED_W
+        };
+        base * self.size_scale()
+    }
+
+    /// Expanded panel height: taller for the Controls panel, the look picker
+    /// and the Notifications list, which need the room.
+    fn expanded_h(&self) -> f32 {
+        let base = if self.on_overview() {
+            if self.controls.is_open() {
+                theme::CONTROL_H
+            } else if self.picker_visible() {
+                theme::PICKER_H
+            } else {
+                theme::EXPANDED_H
+            }
+        } else if self.page_ids.get(self.current).copied() == Some("notifications") {
+            theme::NOTIFICATIONS_H
+        } else if self.page_ids.get(self.current).copied() == Some("football") {
+            theme::FOOTBALL_H
+        } else {
+            theme::EXPANDED_H
+        };
+        base * self.size_scale()
+    }
+
+    /// One square per page for the icon row, centered in the expanded panel.
+    /// Narrower slots when many pages are enabled so the row always fits, and
+    /// both the row and the icons follow the notch size.
+    fn icon_rects(&self) -> Vec<Rect> {
+        let p = self.expanded_panel();
+        let k = self.size_scale();
+        let n = self.pages.len();
+        if n == 0 {
+            return Vec::new();
         }
+        let slot = ((p.w - 2.0 * theme::CARD_INSET) / n as f32).min(theme::ICON_SLOT * k).max(1.0);
+        let total = slot * n as f32;
+        let cy = self.panel().bottom() - theme::BODY_MARGIN_B * k / 2.0;
+        let box_w = (slot - 2.0 * k).min(theme::ICON_BOX * k).max(6.0);
+        (0..n)
+            .map(|i| {
+                let cx = p.center().x - total / 2.0 + (i as f32 + 0.5) * slot;
+                Rect::new(cx - box_w / 2.0, cy - box_w / 2.0, box_w, box_w)
+            })
+            .collect()
+    }
+
+    /// The floating capsule behind the page icons (the macOS-style dock).
+    fn icon_dock_rect(&self) -> Option<Rect> {
+        let icons = self.icon_rects();
+        let first = *icons.first()?;
+        let last = *icons.last()?;
+        let k = self.size_scale();
+        let slot = if icons.len() > 1 {
+            icons[1].center().x - first.center().x
+        } else {
+            theme::ICON_SLOT * k
+        };
+        let pad = theme::DOCK_PAD * k;
+        let h = theme::DOCK_H * k;
+        let cy = first.center().y;
+        let panel = self.expanded_panel();
+        let left = (first.center().x - slot / 2.0 - pad).max(panel.x + 10.0);
+        let right = (last.center().x + slot / 2.0 + pad).min(panel.right() - 10.0);
+        Some(Rect::new(left, cy - h / 2.0, (right - left).max(1.0), h))
+    }
+
+    /// Cursor in window DIPs, but only while it is over the expanded panel.
+    fn icon_cursor(&self) -> Option<Point> {
+        let mut pt = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() || !ScreenToClient(self.hwnd, &mut pt).as_bool() {
+                return None;
+            }
+        }
+        let p = Point { x: pt.x as f32 / self.scale, y: pt.y as f32 / self.scale };
+        self.panel().contains(p).then_some(p)
+    }
+
+    /// Per-icon magnification from the cursor's distance to the dock (the
+    /// macOS dock effect): the icon under the cursor grows, neighbours a little.
+    fn icon_scales(&self, icons: &[Rect], cursor: Option<Point>) -> Vec<f32> {
+        let Some(pt) = cursor else { return vec![1.0; icons.len()] };
+        let k = self.size_scale();
+        let slot = if icons.len() > 1 {
+            (icons[1].center().x - icons[0].center().x).abs()
+        } else {
+            theme::ICON_SLOT * k
+        };
+        let cy = icons.first().map(|r| r.center().y).unwrap_or(0.0);
+        let vy = (1.0 - (pt.y - cy).abs() / (theme::DOCK_H * k * 1.8)).clamp(0.0, 1.0);
+        icons
+            .iter()
+            .map(|r| {
+                let fx = (1.0 - (pt.x - r.center().x).abs() / (slot * 1.5)).clamp(0.0, 1.0);
+                1.0 + 0.38 * smoothstep(fx * vy)
+            })
+            .collect()
     }
 
     fn place_window(&mut self) {
@@ -518,13 +800,13 @@ impl App {
             unsafe {
                 let dpi = GetDpiForMonitor(monitor.handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
                 let scale = if dpi.is_ok() && dpi_x != 0 { dpi_x as f32 / 96.0 } else { self.scale };
-                let replacement = if scale != self.scale {
-                    let (px_w, px_h) = window_size(scale);
-                    create_gfx(self.hwnd, px_w, px_h, scale).ok()
+                let want = window_size(scale, self.size_scale());
+                let replacement = if scale != self.scale || want != self.win_px {
+                    create_gfx(self.hwnd, want.0, want.1, scale).ok()
                 } else {
                     None
                 };
-                let (px_w, px_h) = window_size(if replacement.is_some() { scale } else { self.scale });
+                let (px_w, px_h) = if replacement.is_some() { want } else { self.win_px };
                 let rect = monitor.rect;
                 let x = rect.left + (rect.right - rect.left - px_w) / 2 + dev_offset_x();
                 let moved = SetWindowPos(self.hwnd, None, x, rect.top, px_w, px_h, SWP_NOACTIVATE | SWP_NOZORDER);
@@ -533,6 +815,7 @@ impl App {
                         let old_hwnd = std::mem::replace(&mut self.gfx_hwnd, hwnd);
                         self.gfx = gfx;
                         self.scale = scale;
+                        self.win_px = want;
                         self.last_region = (0, 0, 0);
                         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         let _ = DestroyWindow(old_hwnd);
@@ -549,17 +832,34 @@ impl App {
     /// The fully expanded panel, used to lay out expanded content.
     fn expanded_panel(&self) -> Rect {
         let w = self.expanded_w();
-        Rect::new((theme::WINDOW_W - w) / 2.0, 0.0, w, theme::EXPANDED_H)
+        Rect::new((self.window_w() - w) / 2.0, 0.0, w, self.expanded_h())
     }
 
     fn body(&self) -> Rect {
         let p = self.expanded_panel();
-        if self.on_overview() {
-            // No arrows on the Overview: the card row uses the full width.
-            Rect::new(p.x + theme::CARD_INSET, p.y + theme::BODY.y, p.w - 2.0 * theme::CARD_INSET, theme::BODY.h)
+        let k = self.size_scale();
+        let margin = theme::BODY_MARGIN_B * k;
+        // Full-height views (the picker and Notifications) use every pixel
+        // between the header and the icon row; the others keep their design
+        // height and are vertically centered, so a larger notch adds breathing
+        // room without stretching their layouts.
+        let tall = self.picker_visible()
+            || self.page_ids.get(self.current).copied() == Some("notifications")
+            || self.page_ids.get(self.current).copied() == Some("football");
+        let design = if self.controls.is_open() {
+            (theme::CONTROL_H - theme::BODY.y - theme::BODY_MARGIN_B).max(0.0)
         } else {
-            theme::BODY.offset(p.x, p.y)
-        }
+            theme::BODY.h
+        };
+        let avail_h = (p.h - theme::BODY.y - margin).max(0.0);
+        let (h, y) = if tall {
+            (avail_h, theme::BODY.y)
+        } else {
+            let h = design.min(avail_h);
+            (h, theme::BODY.y + (avail_h - h) / 2.0)
+        };
+        let inset = if self.on_overview() { theme::CARD_INSET } else { theme::BODY.x };
+        Rect::new(p.x + inset, p.y + y, p.w - 2.0 * inset, h)
     }
 
     /// Page indices of the Overview cards in the user's order (enabled pages
@@ -636,6 +936,11 @@ impl App {
         self.style_button().offset(-30.0, 0.0)
     }
 
+    /// Quick-settings (control panel) button, left of the edit button.
+    fn controls_button(&self) -> Rect {
+        self.edit_button().offset(-30.0, 0.0)
+    }
+
     fn editor_visible(&self) -> bool {
         self.on_overview() && self.card_editing && !self.picker_visible()
     }
@@ -700,35 +1005,63 @@ impl App {
         changed
     }
 
-    /// Tiles of the background picker: (index into `BACKGROUNDS`, rect).
-    fn picker_tiles(&self) -> Vec<(usize, Rect)> {
+    /// Look picker: the background tiles and the notch size pills, relative to
+    /// the picker's vertically centered group.
+    fn picker_layout(&self) -> (Vec<(usize, Rect)>, Vec<(usize, Rect)>) {
         let body = self.body();
-        let (w, h, gap) = (150.0, 54.0, 12.0);
-        let total = w * BACKGROUNDS.len() as f32 + gap * (BACKGROUNDS.len() as f32 - 1.0);
-        let x0 = body.center().x - total / 2.0;
-        let y = body.bottom() - h - 2.0;
-        (0..BACKGROUNDS.len()).map(|i| (i, Rect::new(x0 + i as f32 * (w + gap), y, w, h))).collect()
+        let top = body.y + ((body.h - PICKER_GROUP_H) / 2.0).max(0.0);
+        let row = |count: usize, w: f32, h: f32, y: f32| -> Vec<(usize, Rect)> {
+            let total = w * count as f32 + PICKER_GAP * (count as f32 - 1.0);
+            let x0 = body.center().x - total / 2.0;
+            (0..count)
+                .map(|i| (i, Rect::new(x0 + i as f32 * (w + PICKER_GAP), top + y, w, h)))
+                .collect()
+        };
+        (
+            row(BACKGROUNDS.len(), PICKER_TILE_W, PICKER_TILE_H, PICKER_TILE_Y),
+            row(SIZE_OPTIONS.len(), PICKER_PILL_W, PICKER_PILL_H, PICKER_PILL_Y),
+        )
     }
 
-    /// Picker input: hovering a tile previews it on the real panel, a click saves it.
+    /// Picker input: hovering a background previews it on the real panel, a
+    /// click saves it; hovering or clicking a size pill picks a notch size.
     fn picker_mouse(&mut self, ev: Mouse) -> bool {
         let pt = match ev {
             Mouse::Move(p) | Mouse::Down(p) => Some(p),
             Mouse::Leave => None,
             _ => return false,
         };
-        let hit = pt.and_then(|p| self.picker_tiles().into_iter().find(|(_, r)| r.contains(p)).map(|(i, _)| i));
-        if let (Mouse::Down(_), Some(i)) = (ev, hit) {
-            // Also closes a reopened picker (reload_settings clears picker_open).
-            self.set_setting(BG_KEY, BACKGROUNDS[i].0);
-            return true;
+        let (tiles, pills) = self.picker_layout();
+        let bg_hit = pt.and_then(|p| tiles.into_iter().find(|(_, r)| r.contains(p)).map(|(i, _)| i));
+        let size_hit = pt.and_then(|p| pills.into_iter().find(|(_, r)| r.contains(p)).map(|(i, _)| i));
+        if let Mouse::Down(_) = ev {
+            // A picker reopened from the palette button stays open so the
+            // choices can be compared; the first-run one closes once a
+            // background is chosen.
+            let keep_open = self.picker_open;
+            let choice = bg_hit
+                .map(|i| (BG_KEY, BACKGROUNDS[i].0))
+                .or_else(|| size_hit.map(|i| (SIZE_KEY, SIZE_OPTIONS[i].0)));
+            if let Some((key, value)) = choice {
+                self.set_setting(key, value);
+                // `reload_settings` closes the picker; reopen it when the user
+                // opened it explicitly from the palette button.
+                self.picker_open = keep_open;
+                self.update_targets();
+                self.start_animation();
+                return true;
+            }
         }
-        let changed = hit != self.background_preview;
-        self.background_preview = hit;
+        let changed = bg_hit != self.background_preview || size_hit != self.size_hover;
+        self.background_preview = bg_hit;
+        self.size_hover = size_hit;
         changed
     }
 
     fn overview_mouse(&mut self, ev: Mouse) -> bool {
+        if self.controls.is_open() && !matches!(ev, Mouse::Wheel(..)) {
+            return self.controls.on_mouse(ev, self.body());
+        }
         if self.picker_visible() && !matches!(ev, Mouse::Wheel(..)) {
             return self.picker_mouse(ev);
         }
@@ -749,15 +1082,6 @@ impl App {
             }
             self.card_hover = hover;
             redraw = true;
-        }
-        if let Mouse::Wheel(_, delta) = ev {
-            self.wheel_acc += delta;
-            if self.wheel_acc.abs() >= 1.0 {
-                let step = if self.wheel_acc < 0.0 { 1 } else { -1 };
-                self.wheel_acc = 0.0;
-                self.step_page(step);
-            }
-            return true;
         }
         let Some((i, r)) = hit else { return redraw };
         match self.pages[i].on_card_mouse(ev, card_content(r)) {
@@ -796,6 +1120,156 @@ impl App {
                 let _ = UnregisterHotKey(self.hwnd, HOTKEY_PREV);
             }
         }
+    }
+
+    /// Two-finger trackpad swipe (horizontal wheel): one page step per gesture,
+    /// on every page.
+    fn on_swipe(&mut self, delta: f32) {
+        if self.expand.target < 0.5 || self.keyboard {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(at) = self.swipe_at {
+            let since = now.duration_since(at);
+            // Still part of the gesture that already stepped a page.
+            if since < SWIPE_COOLDOWN {
+                return;
+            }
+            if since > SWIPE_RESET {
+                self.swipe_acc = 0.0;
+            }
+        }
+        self.swipe_acc += delta;
+        if self.swipe_acc.abs() < SWIPE_STEP {
+            return;
+        }
+        let step = if self.swipe_acc * SWIPE_NEXT_SIGN > 0.0 { 1 } else { -1 };
+        self.swipe_acc = 0.0;
+        self.swipe_at = Some(now);
+        self.step_page(step);
+        if !self.animating {
+            self.redraw();
+        }
+    }
+
+    /// Pages whose content scrolls with the wheel keep it. The others treat a
+    /// downward swipe/scroll as "open Controls", like a phone's quick settings.
+    fn wheel_opens_controls(&self) -> bool {
+        matches!(
+            self.page_ids.get(self.current).copied(),
+            Some("overview" | "system" | "focus" | "weather" | "football" | "claude" | "opencode")
+        )
+    }
+
+    /// Opens the quick-settings Controls over the Overview from any page.
+    fn open_controls_panel(&mut self) {
+        if self.controls.is_open() {
+            return;
+        }
+        let previous = self.current;
+        if let Some(i) = self.page_ids.iter().position(|id| *id == OVERVIEW_ID) {
+            if self.current != i {
+                self.go_to(i);
+            }
+        }
+        self.card_editing = false;
+        self.picker_open = false;
+        self.background_preview = None;
+        self.controls.open_panel();
+        self.controls_return = Some(previous);
+        self.update_targets();
+        self.start_animation();
+    }
+
+    /// Closes Controls and goes back to the page it was opened from.
+    fn close_controls_to_previous(&mut self) {
+        if !self.controls.is_open() {
+            return;
+        }
+        let previous = self.controls_return.take();
+        self.controls.close_panel();
+        if let Some(i) = previous.filter(|i| *i < self.pages.len() && *i != self.current) {
+            self.go_to(i);
+            return;
+        }
+        self.update_targets();
+        self.start_animation();
+    }
+
+    /// Wheel gesture over the notch on a page without its own scrolling: down
+    /// opens the Controls panel, up closes it and restores the previous page
+    /// (the gesture is symmetric, like a phone's quick-settings shade).
+    /// Returns true when the wheel event was consumed.
+    fn on_wheel_gesture(&mut self, delta: f32) -> bool {
+        if delta == 0.0 {
+            return false;
+        }
+        let now = Instant::now();
+        if self.wheel_at.is_none_or(|at| now.duration_since(at) > SWIPE_RESET) {
+            self.wheel_down = 0.0;
+            self.wheel_up = 0.0;
+        }
+        self.wheel_at = Some(now);
+        if delta < 0.0 {
+            // Down: open Controls, once.
+            self.wheel_up = 0.0;
+            if self.controls.is_open() {
+                self.wheel_down = 0.0;
+                return false;
+            }
+            self.wheel_down -= delta;
+            if self.wheel_down < WHEEL_OPEN_STEP {
+                return false;
+            }
+            self.wheel_down = 0.0;
+            self.wheel_at = None;
+            self.open_controls_panel();
+            return true;
+        }
+        // Up: close Controls and return to the page we came from.
+        self.wheel_down = 0.0;
+        if !self.controls.is_open() {
+            return false;
+        }
+        self.wheel_up += delta;
+        if self.wheel_up < WHEEL_OPEN_STEP {
+            return false;
+        }
+        self.wheel_up = 0.0;
+        self.wheel_at = None;
+        self.close_controls_to_previous();
+        true
+    }
+
+    /// Mouse wheel input through raw input, which (unlike `WM_MOUSEHWHEEL`) is
+    /// delivered while the notch is not the active window. Only used while the
+    /// cursor is on the notch, so it never steals another window's scrolling.
+    fn on_raw_input(&mut self, lparam: LPARAM) {
+        if !self.cursor_inside() {
+            return;
+        }
+        let mut data = RAWINPUT::default();
+        let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+        let read = unsafe {
+            GetRawInputData(
+                HRAWINPUT(lparam.0 as _),
+                RID_INPUT,
+                Some(&mut data as *mut _ as *mut _),
+                &mut size,
+                std::mem::size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if read == u32::MAX || data.header.dwType != RIM_TYPEMOUSE.0 {
+            return;
+        }
+        let mouse = unsafe { data.data.mouse };
+        let buttons = unsafe { mouse.Anonymous.Anonymous };
+        if buttons.usButtonFlags & RI_MOUSE_HWHEEL as u16 == 0 {
+            return;
+        }
+        let delta = buttons.usButtonData as i16 as f32 / WHEEL_DELTA as f32;
+        debug_input("raw-hwheel", delta);
+        self.on_swipe(delta);
     }
 
     fn on_hotkey(&mut self, id: i32) {
@@ -886,14 +1360,79 @@ impl App {
             self.expand.target = target;
             self.start_animation();
         }
+        // The celebration is transient: opening the notch takes over from it.
+        if expanded && self.charge.is_some() {
+            self.end_charge();
+        }
         self.update_targets();
         if !expanded {
+            self.controls.close_panel();
+            self.controls_return = None;
             self.picker_open = false;
             self.card_editing = false;
             self.background_preview = None;
             self.set_page_hotkeys(false);
             self.show_next_peek();
         }
+    }
+
+    /// Reads the battery and starts the plug-in celebration on a fresh charger
+    /// connection. Called once a second and on WM_POWERBROADCAST, so the
+    /// animation appears as soon as the cable goes in.
+    fn refresh_battery(&mut self) {
+        let battery = read_battery();
+        let was_plugged = self.battery.plugged;
+        let changed = battery != self.battery;
+        self.battery = battery;
+        self.battery_fill.target = battery_fraction(&battery);
+        if battery.plugged && !was_plugged {
+            self.start_charge();
+        } else if !battery.plugged && self.charge.is_some() {
+            self.end_charge();
+        }
+        if changed {
+            self.start_animation();
+        }
+    }
+
+    fn start_charge(&mut self) {
+        // The panel and the typing notch own their space; don't fight them.
+        if self.expand.target >= 0.5 || self.keyboard || self.minimal {
+            return;
+        }
+        let Some(percent) = self.battery.percent else { return };
+        let burst = ChargeBurst {
+            started: Instant::now(),
+            from: 0.0,
+            to: percent as f32 / 100.0,
+            percent,
+        };
+        self.charge_display = Some(burst);
+        self.charge = Some(burst);
+        self.charge_t.snap(0.0);
+        self.charge_t.target = 1.0;
+        self.update_targets();
+        self.start_animation();
+    }
+
+    fn end_charge(&mut self) {
+        if self.charge.take().is_none() {
+            return;
+        }
+        self.charge_t.target = 0.0;
+        self.update_targets();
+        self.show_next_peek();
+        self.start_animation();
+    }
+
+    /// Ends the celebration after `CHARGE_MS`; returns true while it runs.
+    fn step_charge(&mut self) -> bool {
+        let Some(started) = self.charge.as_ref().map(|c| c.started) else { return false };
+        if started.elapsed().as_millis() >= CHARGE_MS as u128 {
+            self.end_charge();
+            return false;
+        }
+        true
     }
 
     fn go_to(&mut self, index: usize) {
@@ -903,6 +1442,8 @@ impl App {
         let direction = if index > self.current { 1.0 } else { -1.0 };
         self.current = index;
         self.card_hover = None;
+        self.controls.close_panel();
+        self.controls_return = None;
         self.picker_open = false;
         self.card_editing = false;
         self.background_preview = None;
@@ -917,19 +1458,25 @@ impl App {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(1.0 / 30.0);
         self.last_frame = now;
-        let a = self.expand.step(dt) | self.width.step(dt) | self.height.step(dt) | self.peek_t.step(dt);
+        let e = self.step_charge();
+        let a = self.expand.step(dt)
+            | self.width.step(dt)
+            | self.height.step(dt)
+            | self.peek_t.step(dt)
+            | self.charge_t.step(dt)
+            | self.battery_fill.step(dt);
         let b = self.page_shift.step(dt);
         let c = self.step_mascot();
         let d = self.activity_animating();
         self.update_region();
         self.redraw();
-        if !a && !b && !c && !d {
+        if !a && !b && !c && !d && !e {
             self.animating = false;
             self.anim_interval = 0;
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_ANIM);
             }
-        } else if !a && !b {
+        } else if !a && !b && !e {
             // Only ambient animation left: 30 fps is plenty and saves CPU.
             self.set_anim_interval(33);
         }
@@ -947,9 +1494,11 @@ impl App {
         let body = self.body();
         let page_shift = self.page_shift.value;
         let battery = &self.battery;
+        let battery_fill = self.battery_fill.value.clamp(0.0, 1.0);
+        let charge_t = self.charge_t.value.clamp(0.0, 1.0);
+        let charge = self.charge_display.as_ref().filter(|_| charge_t > 0.01);
         let current = self.current;
-        let page_count = self.pages.len();
-        let title = self.pages[current].title();
+        let title = if self.controls.is_open() { "Controls".to_string() } else { self.pages[current].title() };
         let overview = self.on_overview();
         let cards = if overview { self.card_layout() } else { Vec::new() };
         let card_hover = self.card_hover;
@@ -958,13 +1507,24 @@ impl App {
         let picker = self.picker_visible();
         let style_button = overview.then(|| self.style_button());
         let edit_button = overview.then(|| self.edit_button());
+        let icons = self.icon_rects();
+        let icon_glyphs: Vec<(&'static str, bool)> = self.page_ids.iter().map(|id| page_icon(id)).collect();
+        let icon_pt = self.icon_cursor();
+        let icon_scale = self.icon_scales(&icons, icon_pt);
+        let icon_dock = self.icon_dock_rect();
+        let controls_open = overview && self.controls.is_open();
+        let controls = &self.controls;
+        let controls_button = self.controls_button();
         let editing = self.editor_visible();
         let chips = if editing { self.editor_chips() } else { Vec::new() };
         let chip_hover = self.chip_hover;
         // The calendar card shows the weather in its corner unless weather has its own card.
         let weather_has_card = weather.is_some_and(|w| cards.iter().any(|(i, _)| *i == w));
-        let picker_tiles = if picker { self.picker_tiles() } else { Vec::new() };
+        let (picker_tiles, picker_sizes) = if picker { self.picker_layout() } else { (Vec::new(), Vec::new()) };
         let shown_bg = self.background_preview.unwrap_or(self.background);
+        let shown_size = self.size;
+        let size_hover = self.size_hover;
+        let k = self.size_scale();
         // Solid while collapsed, fading to the chosen opacity as the panel opens.
         let bg_alpha = 1.0 + (BACKGROUNDS[shown_bg].2 - 1.0) * t.clamp(0.0, 1.0);
         let mascot = &self.mascot;
@@ -977,7 +1537,11 @@ impl App {
             let st = unsafe { GetLocalTime() };
             let clock = format!("{:02}:{:02}", st.wHour, st.wMinute);
 
-            let collapsed_alpha = (1.0 - t / 0.45).clamp(0.0, 1.0) * (1.0 - peek_t / 0.45).clamp(0.0, 1.0);
+            // Idle content clears out quickly for the charger celebration so the
+            // clock never ghosts through the "Charging" text.
+            let collapsed_alpha = (1.0 - t / 0.45).clamp(0.0, 1.0)
+                * (1.0 - peek_t / 0.45).clamp(0.0, 1.0)
+                * (1.0 - smoothstep(charge_t / 0.55)).clamp(0.0, 1.0);
             if collapsed_alpha > 0.01 {
                 ctx.push_clip(panel);
                 ctx.opacity = collapsed_alpha;
@@ -987,18 +1551,29 @@ impl App {
                     mascot.draw(ctx, panel);
                     if !minimal {
                         ctx.opacity = collapsed_alpha * (1.0 - mascot.visibility());
-                        draw_battery(ctx, Point { x: panel.x + 18.0, y: panel.h / 2.0 }, battery);
+                        if battery.percent.is_some() {
+                            draw_battery(ctx, Point { x: panel.x + 22.0, y: panel.h / 2.0 }, battery, battery_fill, 1.0, 1.0);
+                        }
                         ctx.text(&clock, panel, TextStyle::new(13.5, Weight::Bold, theme::TEXT).align(Align::Center));
                     }
                 }
                 ctx.pop_clip();
             }
 
-            if let (Some(p), true) = (peek, peek_t > 0.4 && t < 0.5) {
+            if let (Some(p), true) = (peek, peek_t > 0.4 && t < 0.5 && charge_t < 0.05) {
                 ctx.push_clip(panel);
                 ctx.opacity = ((peek_t - 0.4) / 0.6).clamp(0.0, 1.0) * (1.0 - t * 2.0).clamp(0.0, 1.0);
                 draw_peek(ctx, panel, p);
                 ctx.pop_clip();
+            }
+
+            // Charger plug-in celebration, on top of the idle content.
+            if let Some(burst) = charge {
+                if t < 0.5 {
+                    ctx.push_clip(panel);
+                    draw_charge(ctx, panel, burst, charge_t);
+                    ctx.pop_clip();
+                }
             }
 
             if t > 0.55 {
@@ -1019,16 +1594,33 @@ impl App {
                 );
                 let date_style = TextStyle::new(12.5, Weight::Regular, theme::TEXT);
                 let clock_style = TextStyle::new(13.5, Weight::Bold, theme::TEXT);
+                let pct_style = TextStyle::new(11.5, Weight::Semibold, battery_color(battery));
                 let date_w = ctx.measure_text(&date, &date_style);
                 let clock_w = ctx.measure_text(&clock, &clock_style);
-                let group_w = 16.0 + 8.0 + date_w + 10.0 + clock_w;
+                let percent = battery.percent.map(|p| format!("{p}%"));
+                let pct_w = percent.as_ref().map_or(0.0, |text| ctx.measure_text(text, &pct_style));
+                let mut group_w = date_w + 10.0 + clock_w;
+                if percent.is_some() {
+                    group_w += 26.0 + 5.0 + pct_w + 10.0;
+                }
                 let mut x = header.center().x - group_w / 2.0;
-                draw_battery(ctx, Point { x: x + 8.0, y: header.h / 2.0 }, battery);
-                x += 24.0;
+                if let Some(text) = &percent {
+                    draw_battery(ctx, Point { x: x + 13.0, y: header.h / 2.0 }, battery, battery_fill, 1.0, 1.0);
+                    x += 26.0 + 5.0;
+                    ctx.text(text, Rect::new(x, 0.0, pct_w + 2.0, header.h), pct_style);
+                    x += pct_w + 10.0;
+                }
                 ctx.text(&date, Rect::new(x, 0.0, date_w + 2.0, header.h), date_style);
                 x += date_w + 10.0;
                 ctx.text(&clock, Rect::new(x, 0.0, clock_w + 2.0, header.h), clock_style);
 
+                // Overview: quick-settings (control panel) button, left of the pencil.
+                if overview {
+                    let b = controls_button;
+                    let fill = if controls_open { theme::CARD_HOVER } else { theme::CARD };
+                    ctx.fill_rect(b, b.h / 2.0, fill);
+                    ctx.text("\u{E9E9}", b, TextStyle::icon(11.0, theme::TEXT));
+                }
                 // Overview: style (background) button at the top-right.
                 if let Some(b) = style_button {
                     let fill = if picker { theme::CARD_HOVER } else { theme::CARD };
@@ -1051,27 +1643,74 @@ impl App {
                     ctx.text(glyph, r, TextStyle::icon(9.0, theme::TEXT));
                 }
 
-                // Page dots.
-                let total_w = (page_count as f32 - 1.0) * (theme::DOT_SIZE + theme::DOT_GAP) + theme::DOT_ACTIVE_W;
-                let mut dx = p.center().x - total_w / 2.0;
-                for i in 0..page_count {
-                    let (w, color) = if i == current {
-                        (theme::DOT_ACTIVE_W, theme::TEXT)
+                // Page icons in a floating macOS-style dock: a translucent
+                // capsule, hover magnification and a running-page dot.
+                if let Some(dock) = icon_dock {
+                    let radius = dock.h / 2.0;
+                    ctx.fill_rect_gradient(
+                        dock,
+                        radius,
+                        Point { x: dock.x, y: dock.y },
+                        Point { x: dock.x, y: dock.bottom() },
+                        &[
+                            (0.0, Color::rgba(1.0, 1.0, 1.0, 0.16)),
+                            (1.0, Color::rgba(1.0, 1.0, 1.0, 0.05)),
+                        ],
+                    );
+                    ctx.stroke_rect(dock, radius, Color::rgba(1.0, 1.0, 1.0, 0.12), 1.0, false);
+                }
+                for (i, r) in icons.iter().enumerate() {
+                    let Some(&(glyph, emoji)) = icon_glyphs.get(i) else { continue };
+                    let active = i == current;
+                    let scale = icon_scale.get(i).copied().unwrap_or(1.0);
+                    let hover = ((scale - 1.0) / 0.38).clamp(0.0, 1.0);
+                    let c = r.center();
+                    if active || hover > 0.02 {
+                        // Soft highlight; the current page keeps a faint one.
+                        let alpha = (if active { 0.07 } else { 0.0 } + hover * 0.13).min(0.22);
+                        ctx.fill_rect(
+                            Rect::new(c.x - 8.0 * k, c.y - 8.0 * k, 16.0 * k, 16.0 * k),
+                            7.0 * k,
+                            Color::rgba(1.0, 1.0, 1.0, alpha),
+                        );
+                    }
+                    let base = if active { theme::ICON_SIZE } else { theme::ICON_SIZE_IDLE };
+                    let size = base * k * scale;
+                    let color = if active || hover > 0.2 { theme::TEXT } else { theme::TEXT_DIM };
+                    // Lift the glyph a little so the running-page dot fits below it.
+                    let glyph_rect = Rect::new(c.x - r.w / 2.0, c.y - r.h / 2.0 - 1.5 * k, r.w, r.h);
+                    if emoji {
+                        ctx.text(glyph, glyph_rect, TextStyle::emoji(size));
                     } else {
-                        (theme::DOT_SIZE, theme::TEXT_FAINT)
-                    };
-                    let r = Rect::new(dx, theme::DOTS_Y - theme::DOT_SIZE / 2.0, w, theme::DOT_SIZE);
-                    ctx.fill_rect(r, theme::DOT_SIZE / 2.0, color);
-                    dx += w + theme::DOT_GAP;
+                        ctx.text(glyph, glyph_rect, TextStyle::icon(size, color));
+                    }
+                    if active {
+                        ctx.fill_circle(
+                            Point { x: c.x, y: c.y + 6.8 * k },
+                            1.35 * k,
+                            Color::rgba(1.0, 1.0, 1.0, if hover > 0.2 { 1.0 } else { 0.75 }),
+                        );
+                    }
                 }
 
                 // Current page, sliding in during page changes.
                 ctx.opacity = alpha * (1.0 - page_shift.abs()).clamp(0.0, 1.0);
                 let dx = page_shift * theme::PAGE_SLIDE;
                 if picker {
-                    draw_picker(ctx, body.offset(dx, 0.0), &picker_tiles, shown_bg, dx);
+                    draw_picker(
+                        ctx,
+                        body.offset(dx, 0.0),
+                        &picker_tiles,
+                        &picker_sizes,
+                        shown_bg,
+                        shown_size,
+                        size_hover,
+                        dx,
+                    );
                 } else if editing {
                     draw_editor(ctx, body.offset(dx, 0.0), &chips, chip_hover, dx);
+                } else if controls_open {
+                    controls.draw(ctx, body.offset(dx, 0.0), dx);
                 } else if overview && cards.is_empty() {
                     let hint = "No cards yet. Click \u{270E} at the top right to add some.";
                     ctx.text(hint, body, TextStyle::new(12.0, Weight::Regular, theme::TEXT_DIM).align(Align::Center));
@@ -1118,21 +1757,8 @@ impl App {
         }
     }
 
-    fn dot_hit(&self, pt: Point) -> Option<usize> {
-        if (pt.y - theme::DOTS_Y).abs() > 7.0 {
-            return None;
-        }
-        let n = self.pages.len();
-        let total_w = (n as f32 - 1.0) * (theme::DOT_SIZE + theme::DOT_GAP) + theme::DOT_ACTIVE_W;
-        let mut x = self.expanded_panel().center().x - total_w / 2.0;
-        for i in 0..n {
-            let w = if i == self.current { theme::DOT_ACTIVE_W } else { theme::DOT_SIZE };
-            if pt.x >= x - theme::DOT_GAP / 2.0 && pt.x < x + w + theme::DOT_GAP / 2.0 {
-                return Some(i);
-            }
-            x += w + theme::DOT_GAP;
-        }
-        None
+    fn icon_hit(&self, pt: Point) -> Option<usize> {
+        self.icon_rects().iter().position(|r| r.inset(-1.0, -1.0).contains(pt))
     }
 
     fn page_mouse(&mut self, ev: Mouse) -> bool {
@@ -1184,10 +1810,21 @@ impl App {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_COLLAPSE);
             }
-            self.set_expanded(true);
         }
         self.set_page_hotkeys(true);
+        // A peek keeps the collapsed size while it is on screen so it can be
+        // clicked; hovering it opens the notch once the peek is gone.
+        if !self.peek_visible() {
+            self.set_expanded(true);
+        }
         if self.is_expanded() && self.page_mouse(Mouse::Move(pt)) && !self.animating {
+            self.redraw();
+        } else if self.is_expanded()
+            && self.icon_dock_rect().is_some_and(|d| d.inset(-2.0, -2.0).contains(pt))
+            && !self.animating
+        {
+            // The dock magnifies icons continuously, so redraw while the cursor
+            // is on it even when the page below reports no change.
             self.redraw();
         }
     }
@@ -1226,7 +1863,26 @@ impl App {
             return;
         }
         if down {
+            if self.on_overview() && self.controls_button().contains(pt) {
+                if self.controls.is_open() {
+                    self.controls.close_panel();
+                    self.controls_return = None;
+                } else {
+                    self.controls.open_panel();
+                    self.card_editing = false;
+                    self.picker_open = false;
+                    self.background_preview = None;
+                }
+                self.update_targets();
+                self.start_animation();
+                if !self.animating {
+                    self.redraw();
+                }
+                return;
+            }
             if self.on_overview() && self.edit_button().contains(pt) {
+                self.controls.close_panel();
+                self.controls_return = None;
                 self.card_editing = !self.card_editing;
                 self.picker_open = false;
                 self.chip_hover = None;
@@ -1236,12 +1892,14 @@ impl App {
                 return;
             }
             if self.on_overview() && self.style_button().contains(pt) {
+                self.controls.close_panel();
+                self.controls_return = None;
                 self.picker_open = !self.picker_open;
                 self.card_editing = false;
                 self.background_preview = None;
-                if !self.animating {
-                    self.redraw();
-                }
+                self.size_hover = None;
+                self.update_targets();
+                self.start_animation();
                 return;
             }
             if let Some(dir) = self.arrow_hit(pt) {
@@ -1250,7 +1908,7 @@ impl App {
                 self.go_to(next);
                 return;
             }
-            if let Some(i) = self.dot_hit(pt) {
+            if let Some(i) = self.icon_hit(pt) {
                 self.go_to(i);
                 return;
             }
@@ -1317,14 +1975,14 @@ impl App {
             clock.tick();
         }
         let st = unsafe { GetLocalTime() };
-        let battery = read_battery();
-        let mut redraw = st.wMinute != self.minute
-            || battery.percent != self.battery.percent
-            || battery.plugged != self.battery.plugged;
+        let mut redraw = st.wMinute != self.minute;
         self.minute = st.wMinute;
-        self.battery = battery;
+        self.refresh_battery();
         for page in &mut self.pages {
             redraw |= page.tick();
+        }
+        if self.on_overview() && self.controls.is_open() {
+            redraw |= self.controls.tick();
         }
         self.refresh_activity();
         if redraw && !self.animating {
@@ -1336,6 +1994,10 @@ impl App {
         let mut redraw = false;
         for page in &mut self.pages {
             redraw |= page.poll();
+        }
+        if self.on_overview() && self.controls.is_open() {
+            self.controls.tick();
+            redraw = true;
         }
         self.refresh_activity();
         if redraw && !self.animating {
@@ -1358,13 +2020,19 @@ impl App {
     }
 
     fn on_char(&mut self, ch: char) {
-        if self.keyboard && self.pages[self.current].on_char(ch) && !self.animating {
+        // Route text whenever a page is editing, not only when the `keyboard`
+        // flag is set: `editing()` is the page's source of truth, and the flag
+        // can be cleared spuriously (e.g. a `WM_KILLFOCUS` race on click).
+        if !(self.keyboard || self.pages[self.current].editing()) {
+            return;
+        }
+        if self.pages[self.current].on_char(ch) && !self.animating {
             self.redraw();
         }
     }
 
     fn on_key(&mut self, vk: u16) {
-        if !self.keyboard {
+        if !(self.keyboard || self.pages[self.current].editing()) {
             return;
         }
         let redraw = self.pages[self.current].on_key(vk);
@@ -1383,6 +2051,8 @@ impl App {
             && self.expand.value < 0.05
             && !self.keyboard
             && battery_ok
+            && self.charge.is_none()
+            && self.charge_t.value < 0.05
             && self.activity.is_none()
             && self.peek.is_none()
     }
@@ -1470,6 +2140,15 @@ impl App {
                     let _ = DestroyMenu(submenu);
                 }
             }
+            if let Ok(submenu) = CreatePopupMenu() {
+                for (i, (_, label)) in SIZE_OPTIONS.iter().enumerate() {
+                    let flags = if i == self.size { MF_STRING | MF_CHECKED } else { MF_STRING };
+                    let _ = AppendMenuW(submenu, flags, MENU_SIZE_FIRST + i, &HSTRING::from(*label));
+                }
+                if AppendMenuW(menu, MF_POPUP, submenu.0 as usize, w!("Notch size")).is_err() {
+                    let _ = DestroyMenu(submenu);
+                }
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Exit"));
@@ -1502,6 +2181,9 @@ impl App {
                 }
                 id if (MENU_BG_FIRST..MENU_BG_FIRST + BACKGROUNDS.len()).contains(&id) => {
                     self.set_setting(BG_KEY, BACKGROUNDS[id - MENU_BG_FIRST].0);
+                }
+                id if (MENU_SIZE_FIRST..MENU_SIZE_FIRST + SIZE_OPTIONS.len()).contains(&id) => {
+                    self.set_setting(SIZE_KEY, SIZE_OPTIONS[id - MENU_SIZE_FIRST].0);
                 }
                 id if id >= MENU_MONITOR_FIRST => {
                     if let Some(monitor) = monitors.get(id - MENU_MONITOR_FIRST) {
@@ -1552,6 +2234,33 @@ impl DropHandler for ShellDrop {
     }
 }
 
+/// Page icon for the navigation row at the bottom of the expanded panel:
+/// `(glyph, emoji)` keyed by the page id stored in settings. Icons are Segoe
+/// MDL2 / Fluent code points; the football page keeps the emoji ball its card
+/// already uses, since the icon fonts have no ball glyph.
+fn page_icon(id: &str) -> (&'static str, bool) {
+    match id {
+        "overview" => ("\u{E8A9}", false),      // tiles
+        "media" => ("\u{E8D6}", false),         // music note
+        "shelf" => ("\u{E8B9}", false),         // folder
+        "todo" => ("\u{E73A}", false),          // check box
+        "clipboard" => ("\u{E77F}", false),     // paste
+        "calendar" => ("\u{E787}", false),      // calendar
+        "focus" => ("\u{E916}", false),         // stopwatch
+        "reminders" => ("\u{EA8F}", false),     // bell
+        "weather" => ("\u{E753}", false),       // cloud
+        "football" => ("\u{26BD}", true),       // soccer ball
+        "system" => ("\u{E7C0}", false),        // server rack
+        "claude" => ("\u{E99A}", false),        // robot
+        "opencode" => ("\u{E943}", false),      // code
+        "notifications" => ("\u{E7E7}", false), // message bubble
+        "privacy" => ("\u{E722}", false),       // camera
+        "games" => ("\u{E7FC}", false),         // game controller
+        "settings" => ("\u{E713}", false),      // gear
+        _ => ("\u{E71D}", false),               // bulleted list
+    }
+}
+
 /// Peek layout: accent icon bubble on the left, title and body on the right.
 fn draw_peek(ctx: &mut DrawCtx, panel: Rect, p: &Peek) {
     let c = Point { x: panel.x + 34.0, y: panel.h / 2.0 + 2.0 };
@@ -1569,15 +2278,41 @@ fn draw_peek(ctx: &mut DrawCtx, panel: Rect, p: &Peek) {
     ctx.text(&p.body, Rect::new(x, mid, w, 18.0), TextStyle::new(12.0, Weight::Regular, theme::TEXT_DIM));
 }
 
-/// One-time background picker shown on the Overview until a style is chosen:
-/// a heading and one tile per style, each previewing its panel opacity over a
-/// colorful backdrop (the live panel follows the hovered tile).
-fn draw_picker(ctx: &mut DrawCtx, body: Rect, tiles: &[(usize, Rect)], shown: usize, dx: f32) {
-    let heading = Rect::new(body.x, body.y, body.w, 18.0);
-    ctx.text("Pick a look for your notch", heading, TextStyle::new(13.5, Weight::Bold, theme::TEXT).align(Align::Center));
-    let sub = Rect::new(body.x, body.y + 17.0, body.w, 14.0);
-    let hint = "Hover to preview, click to choose. You can change it later in Settings.";
-    ctx.text(hint, sub, TextStyle::new(10.5, Weight::Regular, theme::TEXT_DIM).align(Align::Center));
+/// Look picker shown on the Overview until a style is chosen (and again from
+/// the palette button): a heading, one tile per background style (each
+/// previewing its panel opacity over a colorful backdrop) and the notch size
+/// options below them.
+fn draw_picker(
+    ctx: &mut DrawCtx,
+    body: Rect,
+    tiles: &[(usize, Rect)],
+    sizes: &[(usize, Rect)],
+    shown_bg: usize,
+    shown_size: usize,
+    size_hover: Option<usize>,
+    dx: f32,
+) {
+    let top = body.y + ((body.h - PICKER_GROUP_H) / 2.0).max(0.0);
+    let heading = Rect::new(body.x, top, body.w, 18.0);
+    ctx.text(
+        "Pick a look for your notch",
+        heading,
+        TextStyle::new(13.5, Weight::Bold, theme::TEXT).align(Align::Center),
+    );
+    let hint = Rect::new(body.x, top + 17.0, body.w, 14.0);
+    ctx.text(
+        "Hover to preview, click to choose. You can change it later in Settings.",
+        hint,
+        TextStyle::new(10.5, Weight::Regular, theme::TEXT_DIM).align(Align::Center),
+    );
+    let label = |ctx: &mut DrawCtx, y: f32, text: &str| {
+        ctx.text(
+            text,
+            Rect::new(body.x, y, body.w, PICKER_LABEL_H),
+            TextStyle::new(10.5, Weight::Semibold, theme::TEXT_FAINT).align(Align::Center),
+        );
+    };
+    label(ctx, top + PICKER_BG_LABEL_Y, "Background");
     for &(i, r) in tiles {
         let r = r.offset(dx, 0.0);
         // Backdrop standing in for the wallpaper.
@@ -1589,10 +2324,37 @@ fn draw_picker(ctx: &mut DrawCtx, body: Rect, tiles: &[(usize, Rect)], shown: us
             &[(0.0, Color::rgba(0.93, 0.30, 0.62, 1.0)), (0.5, Color::rgba(0.55, 0.38, 1.0, 1.0)), (1.0, Color::rgba(0.10, 0.85, 0.65, 1.0))],
         );
         // The panel at this style's opacity.
-        ctx.fill_rect(r.inset(8.0, 8.0), 8.0, theme::BG.with_alpha(BACKGROUNDS[i].2));
-        ctx.text(BACKGROUNDS[i].1, r.inset(8.0, 8.0), TextStyle::new(12.5, Weight::Bold, theme::TEXT).align(Align::Center));
-        let (color, width) = if i == shown { (theme::TEXT, 2.0) } else { (theme::BORDER, 1.0) };
+        ctx.fill_rect(r.inset(7.0, 7.0), 8.0, theme::BG.with_alpha(BACKGROUNDS[i].2));
+        ctx.text(BACKGROUNDS[i].1, r.inset(7.0, 7.0), TextStyle::new(12.0, Weight::Bold, theme::TEXT).align(Align::Center));
+        let (color, width) = if i == shown_bg { (theme::TEXT, 2.0) } else { (theme::BORDER, 1.0) };
         ctx.stroke_rect(r, 12.0, color, width, false);
+    }
+    label(ctx, top + PICKER_SIZE_LABEL_Y, "Size");
+    for &(i, r) in sizes {
+        let r = r.offset(dx, 0.0);
+        let active = i == shown_size;
+        let hovered = size_hover == Some(i);
+        let fill = if active {
+            theme::TEXT
+        } else if hovered {
+            theme::CARD_HOVER
+        } else {
+            theme::CARD
+        };
+        ctx.fill_rect(r, r.h / 2.0, fill);
+        if !active {
+            ctx.stroke_rect(r, r.h / 2.0, theme::BORDER.with_alpha(0.5), 1.0, false);
+        }
+        let fg = if active { theme::BG } else { theme::TEXT };
+        // A tiny notch bar whose width previews the size.
+        let bar_w = [22.0, 30.0, 38.0].get(i).copied().unwrap_or(30.0);
+        let bar = Rect::new(r.center().x - bar_w / 2.0, r.y + 6.0, bar_w, 5.0);
+        ctx.fill_rect(bar, 2.5, fg.with_alpha(if active { 0.85 } else { 0.45 }));
+        ctx.text(
+            SIZE_OPTIONS.get(i).map_or("", |(_, name)| *name),
+            Rect::new(r.x, r.y + 12.0, r.w, r.h - 14.0),
+            TextStyle::new(11.0, Weight::Semibold, fg).align(Align::Center),
+        );
     }
 }
 
@@ -1676,19 +2438,164 @@ fn draw_card_background(ctx: &mut DrawCtx, r: Rect, accent: Color, hovered: bool
     ctx.stroke_rect(r, theme::CARD_RADIUS, accent.with_alpha(if hovered { 0.75 } else { 0.40 }), 1.0, false);
 }
 
-fn draw_battery(ctx: &mut DrawCtx, center: Point, battery: &Battery) {
-    let fraction = battery.percent.map_or(1.0, |p| p as f32 / 100.0);
-    let color = match battery.percent {
-        Some(p) if p <= 15 && !battery.plugged => theme::DANGER,
-        Some(p) if p <= 30 && !battery.plugged => theme::WARN,
-        _ => theme::ACCENT,
-    };
-    ctx.stroke_circle(center, 6.5, color.with_alpha(0.25), 2.0);
-    ctx.arc(center, 6.5, fraction, color, 2.0);
+/// Total width of the battery glyph (body + gap + nub) at scale 1.
+const BATTERY_GLYPH_W: f32 = 22.0 + 1.6 + 2.2;
+
+/// Apple-style battery glyph centered on `center`: a rounded body with a
+/// terminal nub, a fill that follows `fill` (0..1), and a white bolt while
+/// charging. Returns the inner fill area for effects that want to sit on it.
+fn draw_battery(
+    ctx: &mut DrawCtx,
+    center: Point,
+    battery: &Battery,
+    fill: f32,
+    scale: f32,
+    bolt_pop: f32,
+) -> Rect {
+    let w = 22.0 * scale;
+    let h = 11.0 * scale;
+    let gap = 1.6 * scale;
+    let nub_w = 2.2 * scale;
+    let body = Rect::new(center.x - BATTERY_GLYPH_W * scale / 2.0, center.y - h / 2.0, w, h);
+    let radius = 3.1 * scale;
+    let stroke = (1.15 * scale).max(1.0);
+    let outline = Color::rgba(1.0, 1.0, 1.0, 0.55);
+    let color = battery_color(battery);
+
     if battery.plugged {
-        let r = Rect::new(center.x - 6.0, center.y - 6.0, 12.0, 12.0);
-        ctx.text("\u{E945}", r, TextStyle::icon(7.5, color));
+        let glow = theme::CHARGE_GREEN;
+        ctx.glow_ellipse(center, 17.0 * scale, 11.0 * scale, glow.with_alpha(0.22), glow.with_alpha(0.0));
     }
+    ctx.fill_rect(body, radius, Color::rgba(1.0, 1.0, 1.0, 0.06));
+
+    let inner = body.inset(stroke * 1.8, stroke * 1.8);
+    let level = fill.clamp(0.0, 1.0);
+    if level > 0.0 {
+        let fw = (inner.w * level).clamp((1.5 * scale).min(inner.w), inner.w);
+        ctx.fill_rect(Rect::new(inner.x, inner.y, fw, inner.h), (inner.h * 0.32).max(1.0), color);
+    }
+    // Outline last so the fill never covers it.
+    ctx.stroke_rect(body, radius, outline, stroke, false);
+
+    let nub = Rect::new(body.right() + gap, center.y - h * 0.24, nub_w, h * 0.48);
+    ctx.fill_rect(nub, nub_w / 2.0, outline);
+
+    if battery.plugged && bolt_pop > 0.01 {
+        draw_bolt(ctx, center, h * 0.80, bolt_pop, Color::rgba(1.0, 1.0, 1.0, 0.97));
+    }
+    inner
+}
+
+/// Lightning bolt centered on `center`; `pop` (0..1) scales it in.
+fn draw_bolt(ctx: &mut DrawCtx, center: Point, height: f32, pop: f32, color: Color) {
+    let h = height * pop.clamp(0.0, 1.2);
+    if h <= 0.2 {
+        return;
+    }
+    let w = h * 0.52;
+    let (x, y) = (center.x - w / 2.0, center.y - h / 2.0);
+    let at = |px: f32, py: f32| Point { x: x + px * w, y: y + py * h };
+    ctx.fill_polygon(
+        &[at(0.64, 0.0), at(0.02, 0.56), at(0.40, 0.56), at(0.22, 1.0), at(0.90, 0.40), at(0.50, 0.40)],
+        color,
+    );
+}
+
+/// The charger plug-in celebration: a green glow, expanding rings, sparks and
+/// a large battery filling up, with "Charging" text. `fade` crossfades it with
+/// the idle content when the notch settles back.
+fn draw_charge(ctx: &mut DrawCtx, panel: Rect, burst: &ChargeBurst, fade: f32) {
+    let elapsed = burst.started.elapsed().as_secs_f32();
+    let cy = panel.h / 2.0;
+
+    let title = if burst.percent >= 100 { "Fully charged" } else { "Charging" };
+    let subtitle = format!("{}% battery", burst.percent);
+    let title_style = TextStyle::new(14.0, Weight::Bold, theme::TEXT);
+    let sub_style = TextStyle::new(11.5, Weight::Medium, theme::CHARGE_GREEN);
+    // Lay the hero battery and the text out as one centered group.
+    let hero_w = BATTERY_GLYPH_W * 2.2;
+    let text_w = ctx.measure_text(title, &title_style).max(ctx.measure_text(&subtitle, &sub_style));
+    let start = panel.x + (panel.w - (hero_w + 14.0 + text_w)).max(0.0) / 2.0;
+    let bx = start + hero_w / 2.0;
+
+    // Fade in as the notch grows; `fade` takes it out while the notch shrinks.
+    let alpha = smoothstep((elapsed / 0.22).clamp(0.0, 1.0)) * fade;
+    if alpha <= 0.005 {
+        return;
+    }
+    ctx.opacity = alpha;
+
+    let pulse = 1.0 + 0.05 * (elapsed * 7.0).sin() * (-elapsed * 0.9).exp();
+    let glow = theme::CHARGE_GREEN;
+    ctx.glow_ellipse(
+        Point { x: bx, y: cy },
+        58.0 * pulse,
+        32.0 * pulse,
+        glow.with_alpha(0.30),
+        glow.with_alpha(0.0),
+    );
+
+    // Two rings ripple out from the battery.
+    for delay in [0.02, 0.24] {
+        let t = ((elapsed - delay) / 0.85).clamp(0.0, 1.0);
+        if t > 0.0 && t < 1.0 {
+            let e = ease_out(t);
+            let w = 52.0 + 40.0 * e;
+            let h = 26.0 + 22.0 * e;
+            let a = (1.0 - t) * 0.55;
+            ctx.stroke_rect(Rect::new(bx - w / 2.0, cy - h / 2.0, w, h), h / 2.0, glow.with_alpha(a), 1.6, false);
+        }
+    }
+
+    // Sparks fly outward and fade.
+    for i in 0..12 {
+        let t = ((elapsed - 0.10 - i as f32 * 0.035) / 0.75).clamp(0.0, 1.0);
+        if t <= 0.0 || t >= 1.0 {
+            continue;
+        }
+        let angle = i as f32 / 12.0 * TAU + 0.35;
+        let dist = 20.0 + ease_out(t) * (30.0 + (i % 4) as f32 * 6.0);
+        let p = Point { x: bx + angle.cos() * dist, y: cy + angle.sin() * dist * 0.55 };
+        let a = (1.0 - t) * 0.9;
+        let r = (1.1 + (i % 3) as f32 * 0.45) * (1.0 - t * 0.5);
+        if i % 3 == 0 {
+            // A few four-point stars among the round sparks.
+            let star = [
+                Point { x: p.x, y: p.y - r * 2.2 },
+                Point { x: p.x + r * 0.9, y: p.y },
+                Point { x: p.x, y: p.y + r * 2.2 },
+                Point { x: p.x - r * 0.9, y: p.y },
+            ];
+            ctx.fill_polygon(&star, theme::TEXT.with_alpha(a));
+        } else {
+            ctx.fill_circle(p, r, glow.with_alpha(a));
+        }
+    }
+
+    // The hero battery pops in, then fills up.
+    let pop = ease_out_back((elapsed / 0.38).clamp(0.0, 1.0));
+    let scale = 0.55 + 0.45 * pop;
+    let fill_t = ((elapsed - 0.10) / 0.80).clamp(0.0, 1.0);
+    let fill = burst.from + (burst.to - burst.from) * ease_out(fill_t);
+    let bolt = ease_out_back(((elapsed - 0.22) / 0.40).clamp(0.0, 1.0));
+    let hero = Battery { percent: Some(burst.percent), plugged: true };
+    ctx.set_transform(scale, Point { x: bx, y: cy }, Point::default());
+    let inner = draw_battery(ctx, Point { x: bx, y: cy }, &hero, fill, 2.2, bolt);
+    // Bright leading edge while the green wave sweeps across the fill.
+    if fill_t > 0.02 && fill_t < 0.98 {
+        let edge = inner.x + inner.w * fill.clamp(0.0, 1.0);
+        ctx.fill_rect(Rect::new(edge - 1.1, inner.y, 2.2, inner.h), 1.1, Color::rgba(1.0, 1.0, 1.0, 0.65));
+    }
+    ctx.reset_transform();
+
+    // Text slides in from the right.
+    let text_in = smoothstep(((elapsed - 0.16) / 0.30).clamp(0.0, 1.0));
+    let tx = start + hero_w + 14.0 + (1.0 - text_in) * 6.0;
+    let right = (panel.right() - 16.0 - tx).max(0.0);
+    ctx.opacity = alpha * text_in;
+    ctx.text(title, Rect::new(tx, cy - 18.0, right, 19.0), title_style);
+    ctx.text(&subtitle, Rect::new(tx, cy + 1.0, right, 17.0), sub_style);
+    ctx.opacity = alpha;
 }
 
 fn startup_enabled() -> bool {
@@ -1782,6 +2689,38 @@ fn dropped_paths(drop: HDROP) -> Vec<PathBuf> {
     }
 }
 
+/// Watches the mouse wheel globally, so a horizontal swipe is seen even when
+/// the notch is not the active window (`WM_MOUSEHWHEEL` is sent to the active
+/// window, and the notch never takes focus).
+fn register_raw_input(hwnd: HWND) {
+    let devices = [RAWINPUTDEVICE {
+        usUsagePage: 0x01, // generic desktop
+        usUsage: 0x02,     // mouse; a touchpad pan is reported as one
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    }];
+    unsafe {
+        let _ = RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    }
+}
+
+/// Development aid: `ADA_DEBUG_INPUT=1` appends every swipe delta to
+/// `input.log` in the local data folder, to see what a touchpad really sends.
+fn debug_input(kind: &str, delta: f32) {
+    if std::env::var_os("ADA_DEBUG_INPUT").is_none() {
+        return;
+    }
+    let path = store::local_dir().join("input.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 32 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    let line = format!("{kind}\t{delta}\n");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 fn point_from_lparam(lparam: LPARAM, scale: f32) -> Point {
     let x = (lparam.0 & 0xFFFF) as i16 as f32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -1806,7 +2745,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         match msg {
             WM_MOUSEMOVE => app.on_mouse_move(point_from_lparam(lparam, app.scale)),
             WM_MOUSELEAVE => app.on_mouse_leave(),
-            WM_LBUTTONDOWN => app.on_button(point_from_lparam(lparam, app.scale), true, false),
+            WM_LBUTTONDOWN => {
+                let pt = point_from_lparam(lparam, app.scale);
+                if !app.on_peek_click(pt) {
+                    app.on_button(pt, true, false);
+                }
+            }
             WM_LBUTTONDBLCLK => app.on_button(point_from_lparam(lparam, app.scale), true, true),
             WM_LBUTTONUP => app.on_button(point_from_lparam(lparam, app.scale), false, false),
             WM_MOUSEWHEEL => {
@@ -1816,10 +2760,27 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let _ = ScreenToClient(hwnd, &mut pt);
                 }
                 let pt = Point { x: pt.x as f32 / app.scale, y: pt.y as f32 / app.scale };
+                // Downward swipe/scroll on a page without its own scrolling
+                // opens Controls; pages with lists keep the wheel.
+                let opened = app.is_expanded()
+                    && app.wheel_opens_controls()
+                    && app.panel().contains(pt)
+                    && app.on_wheel_gesture(delta);
+                if opened {
+                    return Some(LRESULT(0));
+                }
                 if app.is_expanded() && app.page_mouse(Mouse::Wheel(pt, delta)) && !app.animating {
                     app.redraw();
                 }
             }
+            WM_MOUSEHWHEEL => {
+                // Two-finger swipe on a precision touchpad, when this window is
+                // the one Windows picks.
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32 / WHEEL_DELTA as f32;
+                debug_input("hwheel", delta);
+                app.on_swipe(delta)
+            }
+            WM_INPUT => app.on_raw_input(lparam),
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
                     app.on_char(ch);
@@ -1829,6 +2790,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_KILLFOCUS => app.end_keyboard(),
             WM_DROPFILES => app.on_drop(dropped_paths(HDROP(wparam.0 as _))),
             WM_DISPLAYCHANGE | WM_DPICHANGED => app.place_window(),
+            WM_POWERBROADCAST_MSG => app.refresh_battery(),
             WM_TIMER if wparam.0 == TIMER_ANIM => app.step_animation(),
             WM_TIMER if wparam.0 == TIMER_TICK => app.on_tick(),
             WM_TIMER if wparam.0 == TIMER_COLLAPSE => app.on_collapse_timer(),
@@ -1867,8 +2829,11 @@ fn dev_offset_x() -> i32 {
     std::env::var("ADA_OFFSET_X").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
-fn window_size(scale: f32) -> (i32, i32) {
-    ((theme::WINDOW_W * scale).round() as i32, (theme::WINDOW_H * scale).round() as i32)
+/// Composition window size for a DPI scale and notch-size scale. The window
+/// only ever covers the widest panel plus room for the ears and the spring
+/// overshoot; it is transparent and clipped to the panel otherwise.
+fn window_size(scale: f32, size: f32) -> (i32, i32) {
+    ((theme::WINDOW_W * size * scale).round() as i32, (theme::WINDOW_H * size * scale).round() as i32)
 }
 
 pub fn run() -> Result<()> {
@@ -1888,7 +2853,7 @@ pub fn run() -> Result<()> {
         RegisterClassExW(&wc);
 
         let scale = GetDpiForSystem() as f32 / 96.0;
-        let (px_w, px_h) = window_size(scale);
+        let (px_w, px_h) = window_size(scale, 1.0);
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
 
         let hwnd = CreateWindowExW(
@@ -1908,7 +2873,9 @@ pub fn run() -> Result<()> {
 
         let (gfx_hwnd, gfx) = create_gfx(hwnd, px_w, px_h, scale)?;
         let _ = ShowWindow(gfx_hwnd, SW_SHOWNOACTIVATE);
+        register_raw_input(hwnd);
         let waker = Waker::new(hwnd);
+        let battery = read_battery();
         let mut app = App {
             hwnd,
             gfx_hwnd,
@@ -1930,7 +2897,11 @@ pub fn run() -> Result<()> {
             pages: Vec::new(),
             page_ids: Vec::new(),
             current: 0,
-            battery: read_battery(),
+            battery,
+            battery_fill: Spring::new(battery_fraction(&battery), 140.0, 22.0),
+            charge: None,
+            charge_display: None,
+            charge_t: Spring::new(0.0, 280.0, 26.0),
             minute: GetLocalTime().wMinute,
             mascot: Mascot::new(),
             mascot_enabled: store::read_kv(SETTINGS_FILE).get("mascot").map_or(true, |v| v != "0"),
@@ -1950,12 +2921,21 @@ pub fn run() -> Result<()> {
             background: 0,
             background_chosen: true,
             background_preview: None,
+            size: 0,
+            size_hover: None,
+            win_px: (px_w, px_h),
             picker_open: false,
             overview_cards: None,
-        card_scales: Vec::new(),
+            card_scales: Vec::new(),
             card_editing: false,
             chip_hover: None,
-            wheel_acc: 0.0,
+            controls: crate::controls::Controls::new(),
+            swipe_acc: 0.0,
+            swipe_at: None,
+            wheel_down: 0.0,
+            wheel_up: 0.0,
+            wheel_at: None,
+            controls_return: None,
             hotkeys: false,
             desktop_clock: None,
         };
@@ -1963,6 +2943,11 @@ pub fn run() -> Result<()> {
         app.width.snap(app.width.target);
         app.height.snap(app.height.target);
         app.place_window();
+        // Development aid: `ADA_TEST_CHARGE=1` plays the plug-in celebration
+        // at startup (combine with `ADA_TEST_BATTERY=64` on a desktop).
+        if std::env::var_os("ADA_TEST_CHARGE").is_some() {
+            app.start_charge();
+        }
         APP.with(|cell| *cell.borrow_mut() = Some(app));
 
         add_tray_icon(hwnd);
@@ -1981,6 +2966,7 @@ pub fn run() -> Result<()> {
                 title: "Merhaba!".to_string(),
                 body: "This is a sample peek from Ada".to_string(),
                 seconds: 4.0,
+                action: None,
             });
         }
 
@@ -2010,5 +2996,23 @@ mod tests {
         assert_eq!(selected(Some("secondary")), Some("secondary"));
         assert_eq!(selected(Some("disconnected")), Some("primary"));
         assert_eq!(selected(None), Some("primary"));
+    }
+
+    #[test]
+    fn battery_colors_follow_level_and_power() {
+        let at = |percent, plugged| Battery { percent, plugged };
+        assert_eq!(battery_color(&at(Some(50), true)), theme::CHARGE_GREEN);
+        assert_eq!(battery_color(&at(Some(15), false)), theme::DANGER);
+        assert_eq!(battery_color(&at(Some(30), false)), theme::WARN);
+        assert_eq!(battery_color(&at(Some(31), false)), theme::TEXT);
+        assert_eq!(battery_color(&at(None, false)), theme::TEXT);
+    }
+
+    #[test]
+    fn battery_fraction_maps_percent() {
+        let at = |percent| Battery { percent, plugged: false };
+        assert_eq!(battery_fraction(&at(None)), 0.0);
+        assert!((battery_fraction(&at(Some(42))) - 0.42).abs() < 1e-6);
+        assert_eq!(battery_fraction(&at(Some(100))), 1.0);
     }
 }

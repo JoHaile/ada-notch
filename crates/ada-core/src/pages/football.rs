@@ -3,8 +3,8 @@
 //!
 //! Data comes from ESPN's public JSON (no key): the team schedule (results and
 //! fixtures) of a few leagues, plus the per-match summary while a match is on.
-//! The team is the ESPN team id in settings.txt (`football_team`, default 1895
-//! = Besiktas). A worker thread refreshes the schedule every 15 minutes and
+//! The team is the ESPN team id in settings.txt (`football_team`, default 382
+//! = Manchester City). A worker thread refreshes the schedule every 15 minutes and
 //! polls the live match every 30 s (from 10 minutes before kick-off until the
 //! match is over). Network errors keep the last good data. Goals, kick-off and
 //! full time raise a peek; the collapsed notch shows a live activity while a
@@ -27,7 +27,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::gfx::{Align, Color, DrawCtx, Point, Rect, TextStyle, Weight};
 use crate::http;
-use crate::pages::{Activity, Page};
+use crate::pages::{Activity, Host, Mouse, Page};
 use crate::store;
 use crate::theme;
 use crate::worker::{self, Peek, Waker};
@@ -37,13 +37,12 @@ const SETTINGS_KEY: &str = "football_team";
 /// "0" turns off keeping the notch open during a live match.
 const KEEP_OPEN_KEY: &str = "football_keep_open";
 const CREST_RETRY: Duration = Duration::from_secs(30 * 60);
-const DEFAULT_TEAM: &str = "1895";
-const LEAGUES: [&str; 5] = [
-    "tur.1",
+const DEFAULT_TEAM: &str = "382";
+const LEAGUES: [&str; 4] = [
+    "eng.1",
     "uefa.champions",
-    "uefa.europa",
-    "uefa.europa.conf",
-    "club.friendly",
+    "eng.league_cup",
+    "eng.fa",
 ];
 
 const SCHEDULE_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -61,6 +60,11 @@ const GLYPH_BALL: &str = "\u{26BD}";
 const GLYPH_FLAG: &str = "\u{1F3C1}";
 const CARD_ACCENT: Color = Color::rgba(0.16, 0.72, 0.36, 1.0);
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+/// Manchester City sky blue (#6CABDD).
+const CITY_BLUE: Color = Color::rgba(0.424, 0.671, 0.867, 1.0);
 
 // ---------------------------------------------------------------------------
 // Data model and parsing
@@ -111,6 +115,10 @@ struct Snapshot {
     last: Option<Event>,
     next: Option<Event>,
     live: Option<Event>,
+    /// Next five upcoming fixtures, soonest first.
+    upcoming: Vec<Event>,
+    /// Last five results, newest first.
+    results: Vec<Event>,
     /// PNG crests by team id, for the two teams of the shown match.
     crests: BTreeMap<String, Arc<Vec<u8>>>,
 }
@@ -133,11 +141,26 @@ fn shown(snap: &Snapshot) -> Option<(&Event, Shown)> {
 
 fn league_name(code: &str) -> &'static str {
     match code {
-        "tur.1" => "Süper Lig",
+        "eng.1" => "Premier League",
         "uefa.champions" => "Champions League",
+        "eng.league_cup" => "Carabao Cup",
+        "eng.fa" => "FA Cup",
+        // Kept so existing data/tests constructing events still read well.
+        "tur.1" => "Süper Lig",
         "uefa.europa" => "Europa League",
         "uefa.europa.conf" => "Conference League",
         _ => "Friendly",
+    }
+}
+
+/// Competition chip color; club-neutral accents per league.
+fn league_color(code: &str) -> Color {
+    match code {
+        "eng.1" => Color::rgba(0.24, 0.10, 0.36, 1.0),      // Premier purple
+        "uefa.champions" => Color::rgba(0.09, 0.16, 0.42, 1.0), // UCL navy
+        "eng.league_cup" => Color::rgba(0.09, 0.45, 0.26, 1.0), // Carabao green
+        "eng.fa" => Color::rgba(0.55, 0.10, 0.16, 1.0),     // FA red
+        _ => theme::CARD,
     }
 }
 
@@ -279,6 +302,15 @@ fn result_of(ev: &Event, team: &str) -> Option<(char, u32, u32)> {
     ))
 }
 
+/// Just the goals, home–away: "2–1" (missing scores read as 0).
+fn score_numeric(ev: &Event) -> String {
+    format!(
+        "{}\u{2013}{}",
+        ev.home.score.unwrap_or(0),
+        ev.away.score.unwrap_or(0)
+    )
+}
+
 /// "BES 2–1 GS".
 fn scoreline(ev: &Event) -> String {
     format!(
@@ -335,6 +367,33 @@ fn is_void(ev: &Event) -> bool {
         .any(|w| d.contains(w))
 }
 
+/// How many matches each tab lists.
+const LIST_LEN: usize = 5;
+
+/// The next `n` upcoming fixtures, soonest first.
+fn upcoming(events: &[Event], now: i64, n: usize) -> Vec<Event> {
+    let mut list: Vec<Event> = events
+        .iter()
+        .filter(|e| e.state == MatchState::Pre && e.ts > now)
+        .cloned()
+        .collect();
+    list.sort_by_key(|e| e.ts);
+    list.truncate(n);
+    list
+}
+
+/// The last `n` results, newest first. Void matches are skipped.
+fn results(events: &[Event], n: usize) -> Vec<Event> {
+    let mut list: Vec<Event> = events
+        .iter()
+        .filter(|e| e.state == MatchState::Post && !is_void(e))
+        .cloned()
+        .collect();
+    list.sort_by_key(|e| std::cmp::Reverse(e.ts));
+    list.truncate(n);
+    list
+}
+
 /// (last result, next match, live match).
 fn pick(events: &[Event], now: i64) -> (Option<&Event>, Option<&Event>, Option<&Event>) {
     let last = events
@@ -377,6 +436,8 @@ fn snapshot(events: &[Event], team: &str, now: i64) -> Snapshot {
         last: last.cloned(),
         next: next.cloned(),
         live: live.cloned(),
+        upcoming: upcoming(events, now, LIST_LEN),
+        results: results(events, LIST_LEN),
         crests: BTreeMap::new(),
     }
 }
@@ -459,6 +520,7 @@ fn peek_for(change: Change, ev: &Event, team: &str) -> Peek {
         title,
         body,
         seconds: PEEK_SECONDS,
+        action: None,
     }
 }
 
@@ -540,6 +602,14 @@ fn local_offset_secs() -> i64 {
 fn fmt_date(ts: i64, offset: i64) -> String {
     let (y, m, d) = days_to_ymd((ts + offset).div_euclid(86_400));
     format!("{d:02}.{m:02}.{y}")
+}
+
+/// "Sat 5 Dec" (local date).
+fn fmt_day_short(ts: i64, offset: i64) -> String {
+    let day = (ts + offset).div_euclid(86_400);
+    let (_, m, d) = days_to_ymd(day);
+    let month = MONTHS[(m.saturating_sub(1)).min(11)];
+    format!("{} {} {}", DAYS[(day + 4).rem_euclid(7) as usize], d, month)
 }
 
 /// "Today 19:00", "Tomorrow 19:00" or "Sun 19:00" (local time).
@@ -646,11 +716,22 @@ impl Crests {
         }
     }
 
-    /// Fills `snap.crests` for the two teams of the shown match.
+    /// Fills `snap.crests` for every team shown: hero match, next-5 opponents,
+    /// last-5 opponents and ourselves. Missing crests keep monogram fallback.
     fn attach(&mut self, snap: &mut Snapshot) {
-        let ids: Vec<String> = shown(snap)
-            .map(|(e, _)| vec![e.home.id.clone(), e.away.id.clone()])
-            .unwrap_or_default();
+        let mut ids: Vec<String> = Vec::new();
+        if let Some((e, _)) = shown(snap) {
+            ids.push(e.home.id.clone());
+            ids.push(e.away.id.clone());
+        }
+        ids.push(snap.team_id.clone());
+        for ev in snap.upcoming.iter().chain(snap.results.iter()) {
+            ids.push(ev.home.id.clone());
+            ids.push(ev.away.id.clone());
+        }
+        ids.retain(|id| !id.is_empty());
+        ids.sort();
+        ids.dedup();
         for id in ids {
             if let Some(bytes) = self.get(&id) {
                 snap.crests.insert(id, bytes);
@@ -867,11 +948,31 @@ enum Load {
     Ready(Snapshot),
 }
 
+/// The two segmented tabs, mirroring Focus's Pomodoro | Timer switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Next,
+    Last,
+}
+
+impl Tab {
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Next => "Next 5",
+            Tab::Last => "Last 5",
+        }
+    }
+}
+
 pub struct FootballPage {
     rx: Receiver<Result<Snapshot, String>>,
     closed: Arc<AtomicBool>,
     state: Load,
     keep_open: bool,
+    /// Which list is shown: upcoming five or last five.
+    tab: Tab,
+    hover_tab: Option<Tab>,
+    hover_row: Option<usize>,
 }
 
 /// Development aid (`ADA_FOOTBALL_DEMO=1`): a fake live match plus a next and
@@ -885,9 +986,9 @@ fn run_demo(tx: Sender<Result<Snapshot, String>>, waker: Waker) {
         alt: None,
         score,
     };
-    let event = |id: &str, ts, state, detail: &str, home, away| Event {
+    let event = |id: &str, league: &'static str, ts, state, detail: &str, home, away| Event {
         id: id.into(),
-        league: "tur.1",
+        league,
         ts,
         state,
         detail: detail.into(),
@@ -896,41 +997,62 @@ fn run_demo(tx: Sender<Result<Snapshot, String>>, waker: Waker) {
         away,
     };
     let now = unix_now();
+    let city = || side(DEFAULT_TEAM, "MNC", "Manchester City", None);
     let live = event(
         "demo",
+        "eng.1",
         now - 70 * 60,
         MatchState::In,
         "67'",
-        side(DEFAULT_TEAM, "BES", "Besiktas", Some(2)),
-        side("432", "GS", "Galatasaray", Some(1)),
+        side(DEFAULT_TEAM, "MNC", "Manchester City", Some(2)),
+        side("432", "LEE", "Leeds", Some(1)),
     );
     let next = event(
         "demo-next",
+        "eng.1",
         now + 26 * 3_600,
         MatchState::Pre,
         "",
-        side("6870", "KAS", "Kasimpasa", None),
-        side(DEFAULT_TEAM, "BES", "Besiktas", None),
+        city(),
+        side("57", "TOT", "Tottenham", None),
     );
     let last = event(
         "demo-last",
+        "eng.1",
         now - 6 * 86_400,
         MatchState::Post,
         "FT",
-        side(DEFAULT_TEAM, "BES", "Besiktas", Some(2)),
-        side("7914", "IBFK", "Istanbul BB", Some(0)),
+        side(DEFAULT_TEAM, "MNC", "Manchester City", Some(2)),
+        side("363", "NEW", "Newcastle", Some(0)),
     );
+    // A few extra fixtures/results so both five-match tabs have content.
+    let upcoming = vec![
+        next.clone(),
+        event("demo-next-2", "uefa.champions", now + 3 * 86_400, MatchState::Pre, "", side("81", "BAR", "Barcelona", None), city()),
+        event("demo-next-3", "eng.league_cup", now + 6 * 86_400, MatchState::Pre, "", city(), side("334", "SUN", "Sunderland", None)),
+        event("demo-next-4", "eng.1", now + 9 * 86_400, MatchState::Pre, "", side("359", "LIV", "Liverpool", None), city()),
+        event("demo-next-5", "eng.1", now + 12 * 86_400, MatchState::Pre, "", city(), side("531", "ARS", "Arsenal", None)),
+    ];
+    let results = vec![
+        last.clone(),
+        event("demo-last-2", "uefa.champions", now - 8 * 86_400, MatchState::Post, "FT", side("541", "REA", "Real Madrid", Some(0)), side(DEFAULT_TEAM, "MNC", "Manchester City", Some(2))),
+        event("demo-last-3", "eng.1", now - 9 * 86_400, MatchState::Post, "FT", side("334", "SUN", "Sunderland", Some(1)), side(DEFAULT_TEAM, "MNC", "Manchester City", Some(1))),
+        event("demo-last-4", "eng.1", now - 10 * 86_400, MatchState::Post, "FT", side(DEFAULT_TEAM, "MNC", "Manchester City", Some(0)), side("531", "ARS", "Arsenal", Some(1))),
+        event("demo-last-5", "eng.fa", now - 11 * 86_400, MatchState::Post, "FT", side("57", "TOT", "Tottenham", Some(1)), side(DEFAULT_TEAM, "MNC", "Manchester City", Some(3))),
+    ];
     worker::peek(peek_for(Change::Goal { ours: true }, &live, DEFAULT_TEAM));
     let mut crests = Crests::default();
     let mut snap = Snapshot {
         team_id: DEFAULT_TEAM.into(),
-        name: Some("Besiktas".into()),
+        name: Some("Manchester City".into()),
         last: Some(last),
         next: Some(next),
         live: Some(live),
+        upcoming,
+        results,
         crests: BTreeMap::new(),
     };
-    for id in ["1895", "432", "6870", "7914"] {
+    for id in [DEFAULT_TEAM, "432", "57", "334", "359", "531", "363", "541", "81"] {
         if let Some(bytes) = crests.get(id) {
             snap.crests.insert(id.to_string(), bytes);
         }
@@ -971,6 +1093,9 @@ impl FootballPage {
             closed,
             state: Load::Loading,
             keep_open,
+            tab: Tab::Next,
+            hover_tab: None,
+            hover_row: None,
         }
     }
 
@@ -978,6 +1103,277 @@ impl FootballPage {
         match &self.state {
             Load::Ready(s) => s.live.as_ref().map(|e| (s, e)),
             _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two-tab page: Next 5 / Last 5 with a "closest match" hero
+// ---------------------------------------------------------------------------
+
+struct FbLayout {
+    header: Rect,
+    hero: Rect,
+    tabs: [Rect; 2],
+    list: Rect,
+    rows: [Rect; LIST_LEN],
+}
+
+fn layout(area: Rect) -> FbLayout {
+    let gap = 3.0;
+    let inner = area.inset(4.0, 0.0);
+    let (header, rest) = inner.split_top(24.0);
+    let hero_h = 78.0;
+    let (hero, rest) = rest.split_top(hero_h + gap);
+    let tab_h = 22.0;
+    let (tab_area, list) = rest.split_top(tab_h + gap);
+    // Segmented switch, centered, two equal pills (mirrors Focus Pomodoro|Timer).
+    let pill_w = ((tab_area.w - 6.0) / 2.0).min(120.0).max(0.0);
+    let group_w = pill_w * 2.0 + 6.0;
+    let tx = tab_area.x + ((tab_area.w - group_w) / 2.0).max(0.0);
+    let tabs = [
+        Rect::new(tx, tab_area.y + 1.0, pill_w, tab_h - 2.0),
+        Rect::new(tx + pill_w + 6.0, tab_area.y + 1.0, pill_w, tab_h - 2.0),
+    ];
+    let row_h = ((list.h - gap * (LIST_LEN as f32 - 1.0)) / LIST_LEN as f32).max(0.0);
+    let mut rows = [Rect::default(); LIST_LEN];
+    for (i, r) in rows.iter_mut().enumerate() {
+        *r = Rect::new(list.x, list.y + i as f32 * (row_h + gap), list.w, row_h);
+    }
+    FbLayout { header, hero, tabs, list, rows }
+}
+
+fn tab_at(p: Point, lay: &FbLayout) -> Option<Tab> {
+    if lay.tabs[0].contains(p) {
+        Some(Tab::Next)
+    } else if lay.tabs[1].contains(p) {
+        Some(Tab::Last)
+    } else {
+        None
+    }
+}
+
+fn row_at(p: Point, lay: &FbLayout) -> Option<usize> {
+    lay.rows.iter().position(|r| r.contains(p))
+}
+
+/// Shorten `s` to fit `w` pixels, adding an ellipsis.
+fn fit(ctx: &DrawCtx, s: &str, style: &TextStyle, w: f32) -> String {
+    if w <= 1.0 {
+        return String::new();
+    }
+    if ctx.measure_text(s, style) <= w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        let mut cand = out.clone();
+        cand.push(ch);
+        cand.push('\u{2026}');
+        if ctx.measure_text(&cand, style) > w {
+            out.push('\u{2026}');
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Rounded "form" pill for one result letter.
+fn result_pill_color(res: char) -> Color {
+    match res {
+        'W' => theme::ACCENT,
+        'L' => theme::DANGER,
+        _ => theme::WARN,
+    }
+}
+
+/// Small rounded league chip with the competition's full name.
+fn draw_league_chip(ctx: &mut DrawCtx, r: Rect, league: &str) {
+    let accent = league_color(league);
+    ctx.fill_rect(r, r.h / 2.0, accent.with_alpha(0.22));
+    ctx.stroke_rect(r, r.h / 2.0, accent.with_alpha(0.55), 1.0, false);
+    let style = TextStyle::new(9.0, Weight::Semibold, theme::TEXT.with_alpha(0.92)).align(Align::Center);
+    let name = fit(ctx, league_name(league), &style, (r.w - 8.0).max(1.0));
+    ctx.text(&name, r, style);
+}
+
+fn draw_page(ctx: &mut DrawCtx, area: Rect, snap: &Snapshot, tab: Tab, hover_tab: Option<Tab>, hover_row: Option<usize>) {
+    let lay = layout(area);
+    let team = snap.team_id.as_str();
+    let offset = local_offset_secs();
+    let faint = TextStyle::new(10.0, Weight::Regular, theme::TEXT_FAINT);
+    let dim = TextStyle::new(10.5, Weight::Regular, theme::TEXT_DIM);
+
+    // Subtle club accent strip.
+    ctx.fill_rect_gradient(
+        Rect::new(area.x, area.y, area.w, 2.0),
+        1.0,
+        Point { x: area.x, y: area.y },
+        Point { x: area.right(), y: area.y },
+        &[
+            (0.0, CITY_BLUE.with_alpha(0.15)),
+            (0.5, CITY_BLUE.with_alpha(0.9)),
+            (1.0, CITY_BLUE.with_alpha(0.15)),
+        ],
+    );
+
+    // ---- Header: crest + name + form ----
+    let name = snap.name.as_deref().unwrap_or("Manchester City");
+    let h = lay.header;
+    let crest_size = 22.0;
+    let crest = Rect::new(h.x, h.y + (h.h - crest_size) / 2.0, crest_size, crest_size);
+    let self_side = Side {
+        id: snap.team_id.clone(),
+        abbr: "MNC".to_string(),
+        name: name.to_string(),
+        color: None,
+        alt: None,
+        score: None,
+    };
+    draw_crest(ctx, crest, &self_side, snap.crests.get(&snap.team_id));
+    let name_style = TextStyle::new(13.0, Weight::Bold, theme::TEXT);
+    // Form pills (newest-first last-5) on the right.
+    let form_w = 5.0 * 9.0 + 4.0 * 3.0;
+    let form_x = h.right() - form_w;
+    let name_rect = Rect::new(
+        crest.right() + 7.0,
+        h.y,
+        (form_x - 6.0 - (crest.right() + 7.0)).max(0.0),
+        h.h,
+    );
+    ctx.text(&fit(ctx, name, &name_style, name_rect.w), name_rect, name_style);
+    // Form pills from `results` (already newest-first), shown oldest→newest.
+    let mut fx = form_x;
+    let mut form: Vec<char> = snap
+        .results
+        .iter()
+        .filter_map(|e| result_of(e, team).map(|(r, _, _)| r))
+        .take(5)
+        .collect();
+    form.reverse();
+    let pad_form = 5 - form.len();
+    for slot in 0..5 {
+        let c = if slot < pad_form { None } else { form.get(slot - pad_form).copied() };
+        let pr = Rect::new(fx, h.center().y - 4.5, 9.0, 9.0);
+        match c {
+            Some(res) => ctx.fill_rect(pr, 2.5, result_pill_color(res)),
+            None => ctx.stroke_rect(pr, 2.5, theme::TEXT_FAINT.with_alpha(0.5), 1.0, false),
+        }
+        fx += 12.0;
+    }
+
+    // ---- Hero: current closest match with date + time + league ----
+    let hero = lay.hero;
+    ctx.fill_rect_gradient(
+        hero,
+        10.0,
+        Point { x: hero.x, y: hero.y },
+        Point { x: hero.x, y: hero.bottom() },
+        &[
+            (0.0, CITY_BLUE.with_alpha(0.16)),
+            (1.0, theme::CARD),
+        ],
+    );
+    ctx.stroke_rect(hero, 10.0, CITY_BLUE.with_alpha(0.35), 1.0, false);
+    match shown(snap) {
+        Some((ev, kind)) => draw_match(ctx, hero.inset(2.0, 1.0), snap, ev, kind),
+        None => ctx.text(
+            "No matches found",
+            hero,
+            TextStyle::new(12.0, Weight::Medium, theme::TEXT_DIM).align(Align::Center),
+        ),
+    }
+
+    // ---- Segmented tabs (Focus Pomodoro|Timer pattern) ----
+    for (rect, which, label) in [
+        (lay.tabs[0], Tab::Next, Tab::Next.label()),
+        (lay.tabs[1], Tab::Last, Tab::Last.label()),
+    ] {
+        let active = tab == which;
+        let hovered = hover_tab == Some(which);
+        let fill = if active {
+            CITY_BLUE.with_alpha(0.28)
+        } else if hovered {
+            theme::CARD_HOVER
+        } else {
+            Color::rgba(1.0, 1.0, 1.0, 0.03)
+        };
+        ctx.fill_rect(rect, rect.h / 2.0, fill);
+        if active {
+            ctx.stroke_rect(rect, rect.h / 2.0, CITY_BLUE.with_alpha(0.7), 1.0, false);
+        }
+        let color = if active { theme::TEXT } else { theme::TEXT_DIM };
+        ctx.text(label, rect, TextStyle::new(10.5, Weight::Medium, color).align(Align::Center));
+    }
+
+    // ---- Five match rows ----
+    let list = match tab {
+        Tab::Next => &snap.upcoming,
+        Tab::Last => &snap.results,
+    };
+    let chip_w = 104.0_f32.min(lay.list.w * 0.32).max(48.0);
+    for i in 0..LIST_LEN {
+        let r = lay.rows[i];
+        let inner = r.inset(3.0, 1.0);
+        let hovered = hover_row == Some(i);
+        ctx.fill_rect(r, 8.0, if hovered { theme::CARD_HOVER } else { theme::CARD });
+        let ev = list.get(i);
+        match ev {
+            None => {
+                ctx.text("\u{2014}", inner, dim.clone().align(Align::Center));
+            }
+            Some(ev) => {
+                let (_, opp, at_home) = ours(ev, team);
+                // League chip.
+                let chip = Rect::new(inner.x + 2.0, inner.y + (inner.h - 15.0).max(0.0) / 2.0, chip_w, 15.0_f32.min(inner.h));
+                draw_league_chip(ctx, chip, ev.league);
+                // Opponent crest.
+                let crest_s = 16.0_f32.min(inner.h);
+                let crest_r = Rect::new(chip.right() + 6.0, inner.y + (inner.h - crest_s) / 2.0, crest_s, crest_s);
+                draw_crest(ctx, crest_r, opp, snap.crests.get(&opp.id));
+                // Right side column.
+                let right_reserve = match tab {
+                    Tab::Next => 122.0,
+                    Tab::Last => 96.0,
+                };
+                let name_x = crest_r.right() + 6.0;
+                let name_w = (inner.right() - right_reserve - name_x).max(0.0);
+                let name_style = TextStyle::new(10.5, Weight::Medium, theme::TEXT);
+                let vs = if at_home { "vs " } else { "at " };
+                let opp_name = fit(ctx, &format!("{vs}{}", opp.name), &name_style, name_w);
+                ctx.text(&opp_name, Rect::new(name_x, inner.y, name_w, inner.h), name_style);
+                match tab {
+                    Tab::Next => {
+                        // Kick-off date + time (local), e.g. "Sat 5 Dec · 15:00".
+                        let date = fmt_day_short(ev.ts, offset);
+                        let time = fmt_clock(ev.ts, offset);
+                        let right_style = TextStyle::new(10.0, Weight::Semibold, theme::TEXT);
+                        let when = format!("{date} \u{00B7} {time}");
+                        let col = Rect::new(inner.right() - 122.0, inner.y, 122.0, inner.h);
+                        ctx.text(&fit(ctx, &when, &right_style, col.w), Rect::new(col.x, inner.y + (inner.h - 11.0).max(0.0) / 2.0, col.w, 11.0), right_style);
+                    }
+                    Tab::Last => {
+                        // Result score, home–away, bold; W/D/L pill at the far right.
+                        let score = score_numeric(ev);
+                        let score_style = TextStyle::new(11.5, Weight::Bold, theme::TEXT).align(Align::Right);
+                        let pill_char = result_of(ev, team).map(|(r, _, _)| r);
+                        // W/D/L pill.
+                        let pr = Rect::new(inner.right() - 15.0, inner.y + (inner.h - 15.0).max(0.0) / 2.0, 15.0, 15.0);
+                        match pill_char {
+                            Some(res) => {
+                                ctx.fill_rect(pr, 4.0, result_pill_color(res));
+                                ctx.text(&res.to_string(), pr, TextStyle::new(9.0, Weight::Bold, Color::rgba(0.0, 0.0, 0.0, 0.85)).align(Align::Center));
+                            }
+                            None => ctx.text("\u{2014}", pr, faint.clone().align(Align::Center)),
+                        }
+                        // Numeric score in its own box, immediately left of the pill.
+                        let score_w = 48.0;
+                        let score_x = (pr.x - 4.0 - score_w).max(inner.x);
+                        ctx.text(&score, Rect::new(score_x, inner.y + (inner.h - 13.0).max(0.0) / 2.0, score_w, 13.0), score_style);
+                    }
+                }
+            }
         }
     }
 }
@@ -1125,9 +1521,38 @@ impl Page for FootballPage {
             Load::Failed => return ctx.text("Couldn't load matches", area, dim),
             Load::Ready(s) => s,
         };
-        match shown(snap) {
-            Some((ev, kind)) => draw_match(ctx, area, snap, ev, kind),
-            None => ctx.text("No matches found", area, dim),
+        draw_page(ctx, area, snap, self.tab, self.hover_tab, self.hover_row);
+    }
+
+    fn on_mouse(&mut self, ev: Mouse, area: Rect, _host: &mut Host) -> bool {
+        let lay = layout(area);
+        match ev {
+            Mouse::Move(p) => {
+                let tab = tab_at(p, &lay);
+                let row = row_at(p, &lay);
+                let changed = tab != self.hover_tab || row != self.hover_row;
+                self.hover_tab = tab;
+                self.hover_row = row;
+                changed
+            }
+            Mouse::Leave => {
+                let changed = self.hover_tab.is_some() || self.hover_row.is_some();
+                self.hover_tab = None;
+                self.hover_row = None;
+                changed
+            }
+            Mouse::Down(p) | Mouse::DoubleClick(p) => {
+                self.hover_tab = tab_at(p, &lay);
+                self.hover_row = row_at(p, &lay);
+                match tab_at(p, &lay) {
+                    Some(t) if t != self.tab => {
+                        self.tab = t;
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            Mouse::Up(_) | Mouse::Wheel(_, _) => false,
         }
     }
 
@@ -1144,7 +1569,7 @@ impl Page for FootballPage {
 
     fn draw_activity(&mut self, ctx: &mut DrawCtx, notch: Rect) {
         let Some((_, ev)) = self.live() else { return };
-        let cy = notch.y + theme::notch::COLLAPSED_H / 2.0;
+        let cy = notch.y + notch.h / 2.0;
         let minute = minute_label(ev);
         let color = if minute == "HT" {
             theme::TEXT_DIM
@@ -1503,6 +1928,8 @@ mod tests {
             last: Some(ev("l", 1, MatchState::Post, 2, 0)),
             next: Some(ev("n", 9, MatchState::Pre, 0, 0)),
             live: Some(ev("v", 5, MatchState::In, 1, 1)),
+            upcoming: Vec::new(),
+            results: Vec::new(),
             crests: BTreeMap::new(),
         };
         let id_kind = |s: &Snapshot| shown(s).map(|(e, k)| (e.id.clone(), k));
@@ -1521,5 +1948,50 @@ mod tests {
         assert!(load_crest("").is_none());
         assert_eq!(crest_key("1895"), crest_key("1895"));
         assert_ne!(crest_key("1895"), crest_key("432"));
+    }
+
+    #[test]
+    fn lists_next_five_and_last_five() {
+        let now = 1_000_000;
+        let mut events = Vec::new();
+        // Out of order on purpose; past + void + live entries are excluded.
+        for i in 0..8 {
+            events.push(ev(&format!("u{i}"), now + (10 - i) * 100_000, MatchState::Pre, 0, 0));
+        }
+        events.push(ev("past-pre", now - 50_000, MatchState::Pre, 0, 0));
+        for i in 0..8 {
+            events.push(ev(&format!("r{i}"), now - (i + 1) * 100_000, MatchState::Post, 1, 0));
+        }
+        events.push(ev("void", now - 5_000, MatchState::Post, 0, 0)); // is_void checked below
+        events.last_mut().unwrap().detail = "Postponed".into();
+        events.push(ev("live", now - 1_000, MatchState::In, 0, 0));
+
+        let up = upcoming(&events, now, LIST_LEN);
+        assert_eq!(up.len(), LIST_LEN);
+        assert!(up.iter().all(|e| e.state == MatchState::Pre && e.ts > now));
+        assert!(up.windows(2).all(|w| w[0].ts <= w[1].ts), "soonest first");
+        // The five soonest fixtures are picked.
+        assert_eq!(up.iter().map(|e| e.id.clone()).collect::<Vec<_>>(), vec!["u7", "u6", "u5", "u4", "u3"]);
+
+        let res = results(&events, LIST_LEN);
+        assert_eq!(res.len(), LIST_LEN);
+        assert!(res.iter().all(|e| e.state == MatchState::Post));
+        assert!(res.iter().all(|e| e.id != "void"), "void matches excluded");
+        assert!(res.windows(2).all(|w| w[0].ts >= w[1].ts), "newest first");
+        assert_eq!(res[0].id, "r0");
+
+        // snapshot() wires the lists in.
+        let snap = snapshot(&events, "1895", now);
+        assert_eq!(snap.upcoming.len(), LIST_LEN);
+        assert_eq!(snap.results.len(), LIST_LEN);
+    }
+
+    #[test]
+    fn day_short_format() {
+        let ts = parse_iso("2026-12-05T16:00Z").unwrap(); // Sat 5 Dec 2026, 16:00Z
+        assert_eq!(fmt_day_short(ts, 0), "Sat 5 Dec");
+        assert_eq!(fmt_day_short(ts + 3_600, 3 * 3_600), "Sat 5 Dec");
+        // +8h local (16:00Z → 00:00 next day) rolls to the next day.
+        assert_eq!(fmt_day_short(ts, 8 * 3_600), "Sun 6 Dec");
     }
 }

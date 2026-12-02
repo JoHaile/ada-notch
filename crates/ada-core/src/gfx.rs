@@ -427,6 +427,30 @@ impl DrawCtx<'_> {
         unsafe { self.dc.FillEllipse(&e, self.brush(color)) };
     }
 
+    /// Filled polygon through `points` (window DIPs), e.g. a lightning bolt.
+    pub fn fill_polygon(&mut self, points: &[Point], color: Color) {
+        if points.len() < 3 {
+            return;
+        }
+        let geometry = (|| -> Result<ID2D1PathGeometry> {
+            unsafe {
+                let geometry = self.res.factory.CreatePathGeometry()?;
+                let sink = geometry.Open()?;
+                let at = |p: &Point| D2D_POINT_2F { x: p.x, y: p.y };
+                sink.BeginFigure(at(&points[0]), D2D1_FIGURE_BEGIN_FILLED);
+                for p in &points[1..] {
+                    sink.AddLine(at(p));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close()?;
+                Ok(geometry.cast()?)
+            }
+        })();
+        if let Ok(geometry) = geometry {
+            unsafe { self.dc.FillGeometry(&geometry, self.brush(color), None) };
+        }
+    }
+
     pub fn stroke_circle(&mut self, center: Point, radius: f32, color: Color, width: f32) {
         let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: center.x, y: center.y }, radiusX: radius, radiusY: radius };
         unsafe { self.dc.DrawEllipse(&e, self.brush(color), width, &self.res.round_stroke) };

@@ -43,6 +43,14 @@ impl Waker {
     }
 }
 
+/// What clicking a [`Peek`] does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeekAction {
+    /// Open the app that raised a Windows notification, addressed by its
+    /// AppUserModelId (same outcome as clicking the Windows toast).
+    OpenApp(String),
+}
+
 /// A short message shown by briefly growing the collapsed notch ("peek"),
 /// e.g. a notification or "Focus time is over".
 #[derive(Clone, Debug)]
@@ -56,6 +64,8 @@ pub struct Peek {
     pub body: String,
     /// How long it stays before the notch shrinks back.
     pub seconds: f32,
+    /// What a click on the peek does; `None` = a click just opens the notch.
+    pub action: Option<PeekAction>,
 }
 
 /// Requests to the shell that may come from any thread. The shell receives

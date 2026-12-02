@@ -74,6 +74,7 @@ pub fn check_now() {
             title: format!("Update available: Ada {version}"),
             body: format!("Tray menu > Download Ada {version}"),
             seconds: 8.0,
+            action: None,
         });
     });
 }

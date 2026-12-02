@@ -16,7 +16,7 @@ mod focus;
 mod football;
 mod games;
 mod media;
-mod notifications;
+pub mod notifications;
 mod opencode;
 mod privacy;
 mod reminders;
