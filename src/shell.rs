@@ -1639,6 +1639,7 @@ impl App {
                     );
                     ctx.fill_rect(hint_rect, hint_h / 2.0, theme::CARD.with_alpha(0.35));
                     ctx.text(hint, hint_rect, hint_style.align(Align::Center));
+                }
 
                 // Overview: quick-settings (control panel) button, left of the pencil.
                 if overview {
