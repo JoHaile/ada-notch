@@ -57,6 +57,9 @@ const SWIPE_COOLDOWN: Duration = Duration::from_millis(320);
 const SWIPE_RESET: Duration = Duration::from_millis(500);
 /// Downward wheel notches (one = 1.0) that open the Controls panel.
 const WHEEL_OPEN_STEP: f32 = 0.9;
+/// A single downward wheel flick larger than this dismisses (collapses) the notch
+/// instead of opening Controls — a deliberate swipe-to-close gesture.
+const COLLAPSE_FLICK: f32 = 2.0;
 const MENU_STARTUP: usize = 1;
 const MENU_EXIT: usize = 2;
 const MENU_MASCOT: usize = 3;
@@ -1211,6 +1214,14 @@ impl App {
         }
         self.wheel_at = Some(now);
         if delta < 0.0 {
+            // A deliberate fast downward flick dismisses the notch instead of
+            // opening Controls — a swipe-to-close gesture.
+            if -delta >= COLLAPSE_FLICK && !self.controls.is_open() {
+                self.wheel_down = 0.0;
+                self.wheel_at = None;
+                self.set_expanded(false);
+                return true;
+            }
             // Down: open Controls, once.
             self.wheel_up = 0.0;
             if self.controls.is_open() {

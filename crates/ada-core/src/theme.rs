@@ -24,3 +24,7 @@ pub const ACCENT: Color = Color::rgba(0.20, 0.86, 0.36, 1.0);
 pub const WARN: Color = Color::rgba(1.0, 0.72, 0.16, 1.0);
 pub const DANGER: Color = Color::rgba(1.0, 0.30, 0.28, 1.0);
 pub const BLUE: Color = Color::rgba(0.30, 0.62, 1.0, 1.0);
+/// Focus ring for keyboard navigation around chrome buttons and toggles.
+pub const FOCUS_RING: Color = Color::rgba(0.30, 0.62, 1.0, 0.55);
+/// Pressed / active state for chrome buttons and page icons.
+pub const PRESSED: Color = Color::rgba(1.0, 1.0, 1.0, 0.22);

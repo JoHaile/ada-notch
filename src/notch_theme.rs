@@ -49,11 +49,12 @@ pub const BOTTOM_RADIUS_GROWTH: f32 = 18.0;
 /// Concave top "ear" radius = BASE + GROWTH * expansion.
 pub const EAR_RADIUS_BASE: f32 = 10.0;
 pub const EAR_RADIUS_GROWTH: f32 = 12.0;
-/// Size springs (stiffness 230, damping 19 - a visible bounce).
-pub const SIZE_STIFFNESS: f32 = 230.0;
-pub const SIZE_DAMPING: f32 = 19.0;
+/// Size springs (stiffness 260, damping 32 - critically damped, snappy open /
+/// close with no visible bounce; matches a native spring feel).
+pub const SIZE_STIFFNESS: f32 = 260.0;
+pub const SIZE_DAMPING: f32 = 32.0;
 /// Horizontal slide distance when switching pages.
-pub const PAGE_SLIDE: f32 = 90.0;
+pub const PAGE_SLIDE: f32 = 60.0;
 
 /// Window size: room for the ears and spring overshoot. The notch's size
 /// setting scales both, and `place_window` resizes the native window to match.
