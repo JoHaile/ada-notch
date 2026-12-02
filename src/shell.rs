@@ -1625,6 +1625,21 @@ impl App {
                 x += date_w + 10.0;
                 ctx.text(&clock, Rect::new(x, 0.0, clock_w + 2.0, header.h), clock_style);
 
+                // Overview: shortcut-hint panel, left of the controls button.
+                if overview && !controls_open && !editing && !picker {
+                    let hint = "Swipe ⇠⇢ pages · ⇩ Controls · Ctrl+Tab";
+                    let hint_style = TextStyle::new(10.0, Weight::Regular, theme::TEXT_FAINT);
+                    let hint_w = ctx.measure_text(hint, &hint_style);
+                    let hint_h = 18.0;
+                    let hint_rect = Rect::new(
+                        controls_button.x - hint_w - 14.0,
+                        (theme::HEADER_H - hint_h) / 2.0 + 1.0,
+                        hint_w + 10.0,
+                        hint_h,
+                    );
+                    ctx.fill_rect(hint_rect, hint_h / 2.0, theme::CARD.with_alpha(0.35));
+                    ctx.text(hint, hint_rect, hint_style.align(Align::Center));
+
                 // Overview: quick-settings (control panel) button, left of the pencil.
                 if overview {
                     let b = controls_button;
